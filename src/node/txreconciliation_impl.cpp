@@ -17,9 +17,11 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -71,6 +73,26 @@ Minisketch TxReconciliationState::ComputeSketch(uint32_t capacity) const
     }
 
     return sketch;
+}
+
+std::pair<std::vector<uint32_t>, std::vector<Wtxid>> TxReconciliationState::GetRelevantIDsFromShortIDs(const std::vector<uint64_t>& diff) const
+{
+    std::vector<Wtxid> remote_missing{};
+    std::vector<uint32_t> local_missing{};
+    // Minisketch::Decode returns its elements as uint64_t whatever the field size. Ours is a 32-bit
+    // field, so they all fit in a uint32_t.
+    for (const auto& diff_short_id : diff) {
+        // Make sure we are within the 32-bit range.
+        Assume(diff_short_id <= std::numeric_limits<uint32_t>::max());
+        const auto local_tx = m_local_set.find(diff_short_id);
+        if (local_tx != m_local_set.end()) {
+            remote_missing.push_back(local_tx->second);
+        } else {
+            local_missing.push_back(diff_short_id);
+        }
+    }
+
+    return {std::move(local_missing), std::move(remote_missing)};
 }
 
 TxReconciliationState* TxReconciliationTrackerImpl::GetRegisteredPeerState(NodeId peer_id)
