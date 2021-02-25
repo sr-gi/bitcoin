@@ -9,6 +9,7 @@
 
 #include <crypto/siphash.h>
 #include <hash.h>
+#include <minisketch.h>
 #include <net.h>
 #include <primitives/transaction_identifier.h>
 #include <sync.h>
@@ -36,9 +37,27 @@ namespace node {
 inline constexpr double Q = 0.25;
 inline constexpr uint16_t Q_PRECISION{(2 << 14) - 1};
 
+/** The size of the field, used to compute sketches to reconcile transactions (see BIP-330). */
+inline constexpr unsigned int RECON_FIELD_SIZE = 32;
+
 /** Static salt component used to compute short txids for sketch construction, see BIP-330. */
 inline const std::string RECON_STATIC_SALT = "Tx Relay Salting";
 inline const HashWriter RECON_SALT_HASHER = TaggedHash(RECON_STATIC_SALT);
+
+/**
+ * Size in bytes of each unit of capacity in a serialized sketch, so a sketch's capacity can be
+ * inferred from its serialized size.
+ */
+inline constexpr unsigned int BYTES_PER_SKETCH_CAPACITY = RECON_FIELD_SIZE / 8;
+
+/**
+ * It is possible that if sketch encodes more elements than the capacity, or
+ * if it is constructed of random bytes, sketch decoding may "succeed",
+ * but the result will be nonsense (false-positive decoding).
+ * Given this coef, a false positive probability will be of 1 in 2**coef.
+ */
+inline constexpr unsigned int RECON_FALSE_POSITIVE_COEF = 16;
+static_assert(RECON_FALSE_POSITIVE_COEF <= 256, "Reducing reconciliation false positives beyond 1 in 2**256 is not supported");
 
 /**
  * Maximum number of wtxids stored in a peer local set, bounded to protect the memory use of
@@ -49,6 +68,13 @@ inline const HashWriter RECON_SALT_HASHER = TaggedHash(RECON_STATIC_SALT);
  * this limit. Transactions that do not fit are announced via fanout instead.
  */
 inline constexpr size_t MAX_RECONSET_SIZE = 2000;
+
+/**
+ * Largest sketch capacity we work with. EstimateSketchCapacity is capped at it, which only takes
+ * effect if the peer sends a q above 1: both set sizes are capped at MAX_RECONSET_SIZE and the
+ * estimate adds 1.
+ */
+inline constexpr uint32_t MAX_SKETCH_CAPACITY = MAX_RECONSET_SIZE + 1;
 
 /**
  * How often we initiate a reconciliation with each peer. Requests to different peers are spread
@@ -139,6 +165,18 @@ public:
      * Adding a different transaction with the same short ID would be a collision.
      */
     std::optional<Wtxid> FindByShortID(uint32_t short_id) const;
+
+    /**
+     * Estimate the capacity of the sketch we send in response to a reconciliation request, based on
+     * the local set size and the parameters the peer sent with the request.
+     */
+    uint32_t EstimateSketchCapacity(size_t local_set_size) const;
+
+    /**
+     * Reconciliation involves computing a space-efficient representation of transaction identifiers (a sketch).
+     * A sketch has a capacity meaning it allows reconciling at most a certain number of elements (see BIP-330).
+     */
+    Minisketch ComputeSketch(uint32_t capacity);
 
 private:
     /** Hasher used to compute salted short IDs, which are necessary for transaction reconciliations. */
