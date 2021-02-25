@@ -7,6 +7,7 @@
 
 #include <common/system.h>
 #include <logging.h>
+#include <node/minisketchwrapper.h>
 #include <random.h>
 #include <util/check.h>
 #include <util/log.h>
@@ -33,6 +34,32 @@ std::optional<Wtxid> TxReconciliationState::FindByShortID(uint32_t short_id) con
     const auto iter = m_short_id_mapping.find(short_id);
     if (iter == m_short_id_mapping.end()) return std::nullopt;
     return iter->second;
+}
+
+uint32_t TxReconciliationState::EstimateSketchCapacity(size_t local_set_size) const
+{
+    const auto set_size_diff = static_cast<uint16_t>(std::abs(int(local_set_size) - int(m_remote_set_size)));
+    const uint16_t min_size = std::min(uint16_t(local_set_size), m_remote_set_size);
+    // Round up to match the bias the sender applied to q (check BIP-330) and to err on the side of a larger sketch
+    // (an under-estimate makes decoding fail, falling back to announcing everything).
+    const auto weighted_min_size = static_cast<uint32_t>(std::ceil(m_remote_q * min_size));
+    const uint32_t estimated_diff = 1 + weighted_min_size + set_size_diff;
+    // The peer chooses q, so cap the result.
+    return std::min<uint32_t>(minisketch_compute_capacity(RECON_FIELD_SIZE, estimated_diff, RECON_FALSE_POSITIVE_COEF), MAX_SKETCH_CAPACITY);
+}
+
+Minisketch TxReconciliationState::ComputeSketch(uint32_t capacity)
+{
+    // Make sure the capacity is within bounds
+    Assume(capacity > 0 && capacity <= MAX_SKETCH_CAPACITY);
+
+    Minisketch sketch = node::MakeMinisketch32(capacity);
+
+    for (const auto& wtxid : m_local_set) {
+        sketch.Add(ComputeShortID(wtxid));
+    }
+
+    return sketch;
 }
 
 TxReconciliationState* TxReconciliationTrackerImpl::GetRegisteredPeerState(NodeId peer_id)
