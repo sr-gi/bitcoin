@@ -26,6 +26,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -178,6 +179,13 @@ public:
      * A sketch has a capacity meaning it allows reconciling at most a certain number of elements (see BIP-330).
      */
     Minisketch ComputeSketch(uint32_t capacity);
+
+    /**
+     * When during reconciliation we find a set difference successfully (by combining sketches),
+     * we want to find which transactions are missing on our and on their side.
+     * For those missing on our side, we may only find short IDs.
+     */
+    std::pair<std::vector<uint32_t>, std::vector<Wtxid>> GetRelevantIDsFromShortIDs(const std::vector<uint64_t>& diff) const;
 
 private:
     /** Hasher used to compute salted short IDs, which are necessary for transaction reconciliations. */
