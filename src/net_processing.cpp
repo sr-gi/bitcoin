@@ -5441,7 +5441,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
     // Disconnect peers sending reconciliation messages if we don't have reconciliation enabled.
     // Peers that never registered are caught by the handlers below (NOT_FOUND).
     if (!m_txreconciliation && (msg_type == NetMsgType::REQTXRCNCL || msg_type == NetMsgType::SKETCH ||
-        msg_type == NetMsgType::REQSKETCHEXT)) {
+        msg_type == NetMsgType::REQSKETCHEXT || msg_type == NetMsgType::RECONCILDIFF)) {
         LogDebug(BCLog::NET, "%s received, but we don't have reconciliation enabled, %s", msg_type, pfrom.DisconnectMsg());
         pfrom.fDisconnect = true;
         return;
@@ -5511,6 +5511,51 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
     if (msg_type == NetMsgType::REQSKETCHEXT) {
         LogDebug(BCLog::NET, "Peer is requesting a sketch extension, which we don't support, %s", pfrom.DisconnectMsg());
         pfrom.fDisconnect = true;
+        return;
+    }
+
+    // Among transactions requested by short ID here, we should send only those transactions
+    // sketched (stored in local set snapshot), because otherwise we would leak privacy (mempool content).
+    if (msg_type == NetMsgType::RECONCILDIFF) {
+        uint8_t recon_result;
+        std::vector<uint32_t> ask_shortids;
+        vRecv >> recon_result >> ask_shortids;
+
+        // BIP330: the success field is interpreted as a boolean and MUST have a
+        // value of either 1 or 0.
+        if (recon_result > 1) {
+            LogDebug(BCLog::NET, "Peer is finalizing reconciliation with an invalid success field, %s", pfrom.DisconnectMsg());
+            pfrom.fDisconnect = true;
+            return;
+        }
+
+        auto result = m_txreconciliation->HandleReconcilDiff(pfrom.GetId(), recon_result != 0, ask_shortids);
+        if (auto remote_missing = std::get_if<std::vector<Wtxid>>(&result)) {
+            AnnounceReconciliationTxs(*remote_missing, pfrom, peer);
+        } else {
+            // Disconnect peers that send reconciliation finalization violating the protocol.
+            switch (std::get<node::ReconciliationError>(result)) {
+            case node::ReconciliationError::NOT_FOUND:
+                LogDebug(BCLog::NET, "Peer is finalizing reconciliation but never registered, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_PHASE:
+                LogDebug(BCLog::NET, "Peer is finalizing reconciliation out of order, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_ROLE:
+                LogDebug(BCLog::NET, "Peer is finalizing reconciliation but we are the initiator, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::PROTOCOL_VIOLATION:
+                // The specific violation is logged where it is detected.
+                LogDebug(BCLog::NET, "Peer violated the reconciliation protocol while finalizing, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::ALREADY_REGISTERED:
+            case node::ReconciliationError::FULL_RECON_SET:
+            case node::ReconciliationError::SHORTID_COLLISION:
+                break; // Not returned by HandleReconcilDiff
+            }
+            pfrom.fDisconnect = true;
+            return;
+        }
         return;
     }
 
