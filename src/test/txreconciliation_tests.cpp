@@ -19,6 +19,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <cmath>
+#include <limits>
 
 using namespace node;
 
@@ -496,6 +497,94 @@ BOOST_AUTO_TEST_CASE(HandleReconciliationRequestTest)
     NodeId peer_id3 = 3;
     AddRegisteredPeer(tracker, peer_id3, /*is_peer_inbound=*/true);
     BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id3, /*peer_recon_set_size=*/0, /*peer_q=*/std::numeric_limits<uint16_t>::max()).has_value());
+}
+
+// The set size a peer claims only feeds our estimate of the sketch capacity, and is capped at
+// MAX_RECONSET_SIZE: claiming more must not make us send a bigger sketch.
+BOOST_AUTO_TEST_CASE(HandleReconciliationRequestClampsSetSizeTest)
+{
+    // The capacity of the sketch we respond with to a request claiming the given set size
+    const auto responded_capacity = [&](uint16_t claimed_set_size) {
+        TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+        NodeId peer_id0 = 0;
+        AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/true);
+        AddTxsToReconSet(tracker, peer_id0, 10, m_rng);
+        BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, claimed_set_size, Q_FORMATTED).has_value());
+        std::vector<uint8_t> skdata;
+        BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+        return skdata.size() / BYTES_PER_SKETCH_CAPACITY;
+    };
+
+    BOOST_CHECK_EQUAL(responded_capacity(std::numeric_limits<uint16_t>::max()),
+                      responded_capacity(static_cast<uint16_t>(MAX_RECONSET_SIZE)));
+}
+
+// The peer chooses q, and a larger q gets a larger sketch, up to MAX_SKETCH_CAPACITY. That way a
+// peer applying the same limit never truncates our sketches.
+BOOST_AUTO_TEST_CASE(EstimatedSketchCapacityTest)
+{
+    // The capacity of the sketch we respond with when both sets have set_size transactions
+    const auto responded_capacity = [&](size_t set_size, uint16_t q) {
+        TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+        NodeId peer_id0 = 0;
+        AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/true);
+        AddTxsToReconSet(tracker, peer_id0, set_size, m_rng);
+        BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, static_cast<uint16_t>(set_size), q).has_value());
+        std::vector<uint8_t> skdata;
+        BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+        return skdata.size() / BYTES_PER_SKETCH_CAPACITY;
+    };
+
+    // The estimate is 1 + q * set_size
+    BOOST_CHECK_EQUAL(responded_capacity(10, /*q=*/Q_PRECISION), 11);
+    BOOST_CHECK_EQUAL(responded_capacity(10, /*q=*/2 * Q_PRECISION), 21);
+    // With full sets, q = 1 reaches the limit and anything above is capped at it
+    BOOST_CHECK_EQUAL(responded_capacity(MAX_RECONSET_SIZE, /*q=*/Q_PRECISION), MAX_SKETCH_CAPACITY);
+    BOOST_CHECK_EQUAL(responded_capacity(MAX_RECONSET_SIZE, /*q=*/std::numeric_limits<uint16_t>::max()), MAX_SKETCH_CAPACITY);
+}
+
+BOOST_AUTO_TEST_CASE(ShouldRespondToReconciliationRequestTest)
+{
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    FastRandomContext frc{/*fDeterministic=*/true};
+    std::vector<uint8_t> skdata;
+
+    // We don't respond to a peer that is not registered, or just pre-registered
+    BOOST_REQUIRE(!tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+    tracker.PreRegisterPeer(peer_id0);
+    BOOST_REQUIRE(!tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+
+    // Nor to one that has not sent a request
+    BOOST_REQUIRE(tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+    BOOST_REQUIRE(!tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+
+    // We respond to a request once. The sketch is empty if we have no transactions for the peer...
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size=*/10, Q_FORMATTED).has_value());
+    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+    BOOST_REQUIRE(skdata.empty());
+    BOOST_REQUIRE(!tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+
+    // ... or if the peer has none for us
+    NodeId peer_id1 = 1;
+    AddRegisteredPeer(tracker, peer_id1, /*is_peer_inbound=*/true);
+    AddTxsToReconSet(tracker, peer_id1, 1, frc);
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id1, /*peer_recon_set_size=*/0, Q_FORMATTED).has_value());
+    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id1, skdata));
+    BOOST_REQUIRE(skdata.empty());
+
+    // With transactions on both sides, we respond with a sketch
+    NodeId peer_id2 = 2;
+    AddRegisteredPeer(tracker, peer_id2, /*is_peer_inbound=*/true);
+    AddTxsToReconSet(tracker, peer_id2, 1, frc);
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id2, /*peer_recon_set_size=*/10, Q_FORMATTED).has_value());
+    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id2, skdata));
+    BOOST_REQUIRE(!skdata.empty());
+
+    // We don't respond to outbound peers, since we are the initiator
+    NodeId peer_id3 = 3;
+    AddRegisteredPeer(tracker, peer_id3, /*is_peer_inbound=*/false);
+    BOOST_REQUIRE(!tracker.ShouldRespondToReconciliationRequest(peer_id3, skdata));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
