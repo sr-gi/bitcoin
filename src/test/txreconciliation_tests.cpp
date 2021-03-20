@@ -18,6 +18,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <cmath>
+
 using namespace node;
 
 /** Testing setup with transaction reconciliation enabled, for the tests that drive
@@ -69,6 +71,8 @@ struct TxReconciliationRelaySetup : public TestingSetup {
 BOOST_FIXTURE_TEST_SUITE(txreconciliation_tests, BasicTestingSetup)
 
 constexpr uint64_t REMOTE_SALT = 0;
+// Our q coefficient as sent in a reconciliation request: rounded up, as BIP-330 requires
+const uint16_t Q_FORMATTED{static_cast<uint16_t>(std::ceil(Q * Q_PRECISION))};
 
 // A pair of wtxids whose short ids collide when the salts are 1 and 2
 const Wtxid COLLIDING_WTXID{Wtxid::FromUint256(uint256("fdfb332e93ecd3b28835f51f9d999278dba2c10fb45611229a17136a00a4d3c9"))};
@@ -460,6 +464,38 @@ BOOST_AUTO_TEST_CASE(InitiateReconciliationRequestTest)
     AddRegisteredPeer(tracker, peer_id2, /*is_peer_inbound=*/false);
     AddTxsToReconSet(tracker, peer_id2, 10, frc);
     BOOST_REQUIRE_EQUAL(tracker.InitiateReconciliationRequest(peer_id2).value().m_set_size, 10);
+}
+
+BOOST_AUTO_TEST_CASE(HandleReconciliationRequestTest)
+{
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+
+    // We cannot handle a request from a peer that is not registered, or just pre-registered
+    BOOST_REQUIRE_EQUAL(tracker.HandleReconciliationRequest(peer_id0, 0, Q_FORMATTED).error(), ReconciliationError::NOT_FOUND);
+    tracker.PreRegisterPeer(peer_id0);
+    BOOST_REQUIRE_EQUAL(tracker.HandleReconciliationRequest(peer_id0, 0, Q_FORMATTED).error(), ReconciliationError::NOT_FOUND);
+
+    BOOST_REQUIRE(tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, 0, Q_FORMATTED).has_value());
+
+    // A peer cannot request a new reconciliation until the ongoing one is completed
+    BOOST_REQUIRE_EQUAL(tracker.HandleReconciliationRequest(peer_id0, 0, Q_FORMATTED).error(), ReconciliationError::WRONG_PHASE);
+
+    // That does not keep other peers from requesting one
+    NodeId peer_id1 = 1;
+    AddRegisteredPeer(tracker, peer_id1, /*is_peer_inbound=*/true);
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id1, 0, Q_FORMATTED).has_value());
+
+    // Outbound peers cannot request reconciliations, since we are the initiator
+    NodeId peer_id2 = 2;
+    AddRegisteredPeer(tracker, peer_id2, /*is_peer_inbound=*/false);
+    BOOST_REQUIRE_EQUAL(tracker.HandleReconciliationRequest(peer_id2, 0, Q_FORMATTED).error(), ReconciliationError::WRONG_ROLE);
+
+    // BIP-330 sets no upper bound on q, so any value is accepted
+    NodeId peer_id3 = 3;
+    AddRegisteredPeer(tracker, peer_id3, /*is_peer_inbound=*/true);
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id3, /*peer_recon_set_size=*/0, /*peer_q=*/std::numeric_limits<uint16_t>::max()).has_value());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
