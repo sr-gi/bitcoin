@@ -242,6 +242,35 @@ std::variant<ReconCoefficients, ReconciliationError> TxReconciliationTrackerImpl
     return std::make_pair(local_set_size, static_cast<uint16_t>(std::ceil(Q * Q_PRECISION)));
 }
 
+std::optional<ReconciliationError> TxReconciliationTrackerImpl::HandleReconciliationRequest(NodeId peer_id, uint16_t peer_recon_set_size, uint16_t peer_q)
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+
+    auto peer_state = GetRegisteredPeerState(peer_id);
+    if (!peer_state) return ReconciliationError::NOT_FOUND;
+
+    // We only respond to reconciliation requests if the peer is the initiator and we are not
+    // in the middle of another reconciliation cycle with it
+    if (peer_state->m_we_initiate) return ReconciliationError::WRONG_ROLE;
+    if (peer_state->m_phase != ReconciliationPhase::NONE) return ReconciliationError::WRONG_PHASE;
+
+    // BIP-330 sets no upper bound on q, so any value is accepted.
+    const double peer_q_converted = static_cast<double>(peer_q) / Q_PRECISION;
+    peer_state->m_remote_q = peer_q_converted;
+    // The set size only feeds our sketch capacity estimate. Cap it at the largest set we would
+    // ever keep ourselves, so a peer cannot claim an inflated size to make us answer a tiny
+    // request with a maximum-capacity sketch. Clamping rather than rejecting keeps us
+    // interoperable with implementations whose own set limit is higher than ours.
+    peer_state->m_remote_set_size = std::min(peer_recon_set_size, static_cast<uint16_t>(MAX_RECONSET_SIZE));
+    peer_state->m_phase = ReconciliationPhase::INIT_REQUESTED;
+
+    LogDebug(BCLog::TXRECONCILIATION, "Reconciliation initiated by peer=%d with the following params: remote_q=%d, remote_set_size=%i.",
+        peer_id, peer_q_converted, peer_state->m_remote_set_size);
+
+    return std::nullopt;
+}
+
 TxReconciliationTracker::TxReconciliationTracker(uint32_t recon_version) : m_impl{std::make_unique<TxReconciliationTrackerImpl>(recon_version)} {}
 
 TxReconciliationTracker::~TxReconciliationTracker() = default;
@@ -290,5 +319,10 @@ bool TxReconciliationTracker::TryRemovingFromSet(NodeId peer_id, const Wtxid& wt
 std::variant<ReconCoefficients, ReconciliationError> TxReconciliationTracker::InitiateReconciliationRequest(NodeId peer_id)
 {
     return m_impl->InitiateReconciliationRequest(peer_id);
+}
+
+std::optional<ReconciliationError> TxReconciliationTracker::HandleReconciliationRequest(NodeId peer_id, uint16_t peer_recon_set_size, uint16_t peer_q)
+{
+    return m_impl->HandleReconciliationRequest(peer_id, peer_recon_set_size, peer_q);
 }
 } // namespace node

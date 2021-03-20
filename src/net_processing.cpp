@@ -5429,6 +5429,39 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         return;
     }
 
+    // Disconnect peers sending reconciliation messages if we don't have reconciliation enabled.
+    // Peers that never registered are caught by the handlers below (NOT_FOUND).
+    if (!m_txreconciliation && msg_type == NetMsgType::REQTXRCNCL) {
+        LogDebug(BCLog::NET, "%s received, but we don't have reconciliation enabled, %s", msg_type, pfrom.DisconnectMsg());
+        pfrom.fDisconnect = true;
+        return;
+    }
+
+    if (msg_type == NetMsgType::REQTXRCNCL) {
+        uint16_t peer_recon_set_size, peer_q;
+        vRecv >> peer_recon_set_size >> peer_q;
+        if (auto error = m_txreconciliation->HandleReconciliationRequest(pfrom.GetId(), peer_recon_set_size, peer_q); error.has_value()) {
+            switch (error.value()) {
+            case node::ReconciliationError::NOT_FOUND:
+                LogDebug(BCLog::NET, "Peer is requesting reconciliation but never registered, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_PHASE:
+                LogDebug(BCLog::NET, "Peer is requesting reconciliation out of order, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_ROLE:
+                LogDebug(BCLog::NET, "Peer is requesting reconciliation but we are the initiator, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::PROTOCOL_VIOLATION:
+            case node::ReconciliationError::ALREADY_REGISTERED:
+            case node::ReconciliationError::FULL_RECON_SET:
+            case node::ReconciliationError::SHORTID_COLLISION:
+                break; // Not returned by HandleReconciliationRequest
+            }
+            pfrom.fDisconnect = true;
+        }
+        return;
+    }
+
     // Ignore unknown message types for extensibility
     LogDebug(BCLog::NET, "Unknown message type \"%s\" from peer=%d", SanitizeString(msg_type), pfrom.GetId());
     return;
