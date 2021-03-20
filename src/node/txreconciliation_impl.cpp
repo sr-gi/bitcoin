@@ -21,6 +21,7 @@
 #include <optional>
 #include <unordered_map>
 #include <variant>
+#include <vector>
 
 namespace node {
 uint32_t TxReconciliationState::ComputeShortID(const Wtxid& wtxid) const
@@ -302,6 +303,43 @@ util::Expected<void, ReconciliationError> TxReconciliationTrackerImpl::HandleRec
     return {};
 }
 
+std::optional<std::vector<uint8_t>> TxReconciliationTrackerImpl::RespondToReconciliationRequest(NodeId peer_id)
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+    std::vector<uint8_t> skdata;
+
+    auto peer_state = GetRegisteredPeerState(peer_id);
+    if (!peer_state) return std::nullopt;
+    if (peer_state->m_we_initiate) return std::nullopt;
+
+    // Return if there is nothing to respond to
+    if (peer_state->m_phase != ReconciliationPhase::REQUESTED) {
+        return std::nullopt;
+    }
+
+    // Compute a sketch over the local reconciliation set.
+    uint32_t sketch_capacity = 0;
+
+    // We send an empty vector in the following 2 cases because reconciliation can't help:
+    // - if we have nothing on our side
+    // - if they have nothing on their side
+    // Then, they will terminate reconciliation early and force flooding-style announcement.
+    if (peer_state->m_remote_set_size > 0 && peer_state->m_local_set.size() > 0) {
+        sketch_capacity = peer_state->EstimateSketchCapacity();
+        // EstimateSketchCapacity estimated difference starts at 1.
+        Assume(sketch_capacity > 0);
+        skdata = peer_state->ComputeSketch(sketch_capacity).Serialize();
+    }
+
+    peer_state->m_phase = ReconciliationPhase::RESPONDED;
+
+    LogDebug(BCLog::TXRECONCILIATION, "Responding with a sketch to reconciliation initiated by peer=%d: sending sketch of capacity=%i.",
+        peer_id, sketch_capacity);
+
+    return skdata;
+}
+
 TxReconciliationTracker::TxReconciliationTracker(uint32_t recon_version) : m_impl{std::make_unique<TxReconciliationTrackerImpl>(recon_version)} {}
 
 TxReconciliationTracker::~TxReconciliationTracker() = default;
@@ -356,5 +394,10 @@ util::Expected<ReconciliationRequestParams, ReconciliationError> TxReconciliatio
 util::Expected<void, ReconciliationError> TxReconciliationTracker::HandleReconciliationRequest(NodeId peer_id, uint16_t peer_recon_set_size, uint16_t peer_q)
 {
     return m_impl->HandleReconciliationRequest(peer_id, peer_recon_set_size, peer_q);
+}
+
+std::optional<std::vector<uint8_t>> TxReconciliationTracker::RespondToReconciliationRequest(NodeId peer_id)
+{
+    return m_impl->RespondToReconciliationRequest(peer_id);
 }
 } // namespace node

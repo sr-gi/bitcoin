@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace node {
 class TxReconciliationTrackerImpl;
@@ -148,6 +149,14 @@ public:
      * If peer violates the protocol, returns an error so we can disconnect.
      */
     util::Expected<void, ReconciliationError> HandleReconciliationRequest(NodeId peer_id, uint16_t peer_recon_set_size, uint16_t peer_q);
+
+    /**
+     * Step 2. Once it's time to respond to reconciliation requests, we construct a sketch from
+     * the local reconciliation set, and return it to be sent to the initiator.
+     * If the peer was not previously registered for reconciliations or the peer didn't request
+     * to reconcile with us, return nullopt.
+     */
+    std::optional<std::vector<uint8_t>> RespondToReconciliationRequest(NodeId peer_id);
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_H

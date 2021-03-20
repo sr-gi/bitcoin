@@ -6587,6 +6587,19 @@ bool PeerManagerImpl::SendMessages(CNode& node)
             MakeAndPushMessage(node, NetMsgType::INV, vInv);
 
         //
+        // Message: reconciliation response
+        //
+        if (m_txreconciliation) {
+            if (const auto skdata{m_txreconciliation->RespondToReconciliationRequest(node.GetId())}) {
+                // It's perfectly valid to send an empty sketch, because we use this behavior
+                // to trigger early reconciliation termination when it won't help anyway:
+                // - we have no transactions for the peer
+                // - the peer has no transactions for us
+                MakeAndPushMessage(node, NetMsgType::SKETCH, *skdata);
+            }
+        }
+
+        //
         // Message: reconciliation request
         //
         if (reconcile) {
