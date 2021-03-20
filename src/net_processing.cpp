@@ -5460,7 +5460,8 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
     // Disconnect peers sending reconciliation messages if we don't have reconciliation enabled.
     // Peers that never registered are caught by the handlers below (NOT_FOUND).
-    if (!m_txreconciliation && (msg_type == NetMsgType::REQTXRCNCL || msg_type == NetMsgType::SKETCH)) {
+    if (!m_txreconciliation && (msg_type == NetMsgType::REQTXRCNCL || msg_type == NetMsgType::SKETCH ||
+        msg_type == NetMsgType::REQSKETCHEXT)) {
         LogDebug(BCLog::NET, "%s received, but we don't have reconciliation enabled, %s", msg_type, pfrom.DisconnectMsg());
         pfrom.fDisconnect = true;
         return;
@@ -5522,6 +5523,14 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             pfrom.fDisconnect = true;
             return;
         }
+        return;
+    }
+
+    // We don't support sketch extensions: a failed decode falls back to announcing the whole
+    // set, and we never request one ourselves.
+    if (msg_type == NetMsgType::REQSKETCHEXT) {
+        LogDebug(BCLog::NET, "Peer is requesting a sketch extension, which we don't support, %s", pfrom.DisconnectMsg());
+        pfrom.fDisconnect = true;
         return;
     }
 
