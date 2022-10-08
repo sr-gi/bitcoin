@@ -17,6 +17,15 @@
 #include <variant>
 
 namespace node {
+TxReconciliationState* TxReconciliationTrackerImpl::GetRegisteredPeerState(NodeId peer_id)
+{
+    AssertLockHeld(m_txreconciliation_mutex);
+    auto salt_or_state = m_states.find(peer_id);
+    if (salt_or_state == m_states.end()) return nullptr;
+
+    return std::get_if<TxReconciliationState>(&salt_or_state->second);
+}
+
 uint64_t TxReconciliationTrackerImpl::PreRegisterPeer(NodeId peer_id)
 {
     AssertLockNotHeld(m_txreconciliation_mutex);
@@ -55,7 +64,7 @@ std::optional<ReconciliationError> TxReconciliationTrackerImpl::RegisterPeer(Nod
     LogDebug(BCLog::TXRECONCILIATION, "Register peer=%d (inbound=%i).", peer_id, is_peer_inbound);
 
     const uint256 full_salt{ComputeSalt(local_salt, remote_salt)};
-    peer_state->second = TxReconciliationState(!is_peer_inbound, full_salt.GetUint64(0), full_salt.GetUint64(1));
+    peer_state->second.emplace<TxReconciliationState>(!is_peer_inbound, full_salt.GetUint64(0), full_salt.GetUint64(1));
     return std::nullopt;
 }
 
@@ -75,6 +84,47 @@ void TxReconciliationTrackerImpl::ForgetPeer(NodeId peer_id)
     if (m_states.erase(peer_id)) {
         LogDebug(BCLog::TXRECONCILIATION, "Forget txreconciliation state of peer=%d.", peer_id);
     }
+}
+
+std::optional<AddToSetError> TxReconciliationTrackerImpl::AddToSet(NodeId peer_id, const Wtxid& wtxid)
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+
+    auto peer_state = GetRegisteredPeerState(peer_id);
+    if (!peer_state) return AddToSetError(ReconciliationError::NOT_FOUND);
+
+    // Transactions which don't make it to the set due to the limit are announced via fanout.
+    if (peer_state->m_local_set.size() >= MAX_RECONSET_SIZE) {
+        LogDebug(BCLog::TXRECONCILIATION, "Reconciliation set maximum size reached for peer=%d.", peer_id);
+        return AddToSetError(ReconciliationError::FULL_RECON_SET);
+    }
+
+    // The caller currently keeps track of the per-peer transaction announcements, so it
+    // should not attempt to add same tx to the set twice. However, if that happens, we will
+    // simply ignore it.
+    if (peer_state->m_local_set.insert(wtxid).second) {
+        LogDebug(BCLog::TXRECONCILIATION, "Added %s to the reconciliation set for peer=%d. Now the set contains %i transactions.",
+            wtxid.ToString(), peer_id, peer_state->m_local_set.size());
+    }
+    return std::nullopt;
+}
+
+bool TxReconciliationTrackerImpl::TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid)
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+
+    auto peer_state = GetRegisteredPeerState(peer_id);
+    if (!peer_state) return false;
+
+    const bool removed = peer_state->m_local_set.erase(wtxid) > 0;
+    if (removed) {
+        LogDebug(BCLog::TXRECONCILIATION, "Removed %s from the reconciliation set for peer=%d. Now the set contains %i transactions.",
+            wtxid.ToString(), peer_id, peer_state->m_local_set.size());
+    }
+
+    return removed;
 }
 
 TxReconciliationTracker::TxReconciliationTracker(uint32_t recon_version) : m_impl{std::make_unique<TxReconciliationTrackerImpl>(recon_version)} {}
@@ -99,5 +149,15 @@ bool TxReconciliationTracker::IsPeerRegistered(NodeId peer_id) const
 void TxReconciliationTracker::ForgetPeer(NodeId peer_id)
 {
     m_impl->ForgetPeer(peer_id);
+}
+
+std::optional<AddToSetError> TxReconciliationTracker::AddToSet(NodeId peer_id, const Wtxid& wtxid)
+{
+    return m_impl->AddToSet(peer_id, wtxid);
+}
+
+bool TxReconciliationTracker::TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid)
+{
+    return m_impl->TryRemovingFromSet(peer_id, wtxid);
 }
 } // namespace node

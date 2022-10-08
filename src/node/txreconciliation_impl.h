@@ -9,20 +9,34 @@
 
 #include <hash.h>
 #include <net.h>
+#include <primitives/transaction_identifier.h>
 #include <sync.h>
 #include <uint256.h>
+#include <util/hasher.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 
 namespace node {
 /** Static salt component used to compute short txids for sketch construction, see BIP-330. */
 inline const std::string RECON_STATIC_SALT = "Tx Relay Salting";
 inline const HashWriter RECON_SALT_HASHER = TaggedHash(RECON_STATIC_SALT);
+
+/**
+ * Maximum number of wtxids stored in a peer local set, bounded to protect the memory use of
+ * reconciliation sets and short ids mappings, and CPU used for sketch computation.
+ * At the default -txsendrate (DEFAULT_TX_SEND_RATE, 14 tx/s) we announce at most 35 tx/s to
+ * outbound peers (2.5x, matching their shorter broadcast interval), plus a 420 tx burst and up to
+ * 70 more on a single take, so an honest set holds at most ~1540 transactions over the 30s between
+ * reconciliations (~910 for inbound peers). This leaves margin before falling back to fanout.
+ */
+inline constexpr size_t MAX_RECONSET_SIZE = 2000;
 
 /**
  * Salt (specified by BIP-330) constructed from contributions from both peers. It is used
@@ -45,6 +59,14 @@ public:
      * based on the direction of the p2p connection.
      */
     bool m_we_initiate;
+
+    /**
+     * Store all wtxids that we would announce to the peer (policy checks passed, etc.)
+     * in this set instead of announcing them right away. When reconciliation time comes, we will
+     * compute a compressed representation of this set (a "sketch") and use it to efficiently
+     * reconcile this set with a set on the peer's side.
+     */
+    std::unordered_set<Wtxid, SaltedWtxidHasher> m_local_set;
 
     /**
      * TODO: These fields are public to ignore -Wunused-private-field. Make private once used in
@@ -80,9 +102,17 @@ public:
     std::optional<ReconciliationError> RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version,
                                                     uint64_t remote_salt) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
+    /** For calls within this class use GetRegisteredPeerState instead. */
     bool IsPeerRegistered(NodeId peer_id) const EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     void ForgetPeer(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+    std::optional<AddToSetError> AddToSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+    bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+private:
+    TxReconciliationState* GetRegisteredPeerState(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(m_txreconciliation_mutex);
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_IMPL_H
