@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <node/txreconciliation.h>
+#include <node/txreconciliation_impl.h>
 
 #include <test/util/common.h>
 #include <test/util/setup_common.h>
@@ -14,6 +15,25 @@ using namespace node;
 BOOST_FIXTURE_TEST_SUITE(txreconciliation_tests, BasicTestingSetup)
 
 constexpr uint64_t REMOTE_SALT = 0;
+
+// Add n random wtxids to a peer's reconciliation set (skipping short id collisions), and return them
+template <typename Tracker>
+std::vector<Wtxid> AddTxsToReconSet(Tracker& tracker, NodeId peer_id, size_t n, FastRandomContext& rng)
+{
+    std::vector<Wtxid> added_txs;
+    while (added_txs.size() < n) {
+        const auto wtxid{Wtxid::FromUint256(rng.rand256())};
+        if (tracker.AddToSet(peer_id, wtxid).has_value()) added_txs.push_back(wtxid);
+    }
+    return added_txs;
+}
+
+// Take a peer through the whole registration
+void AddRegisteredPeer(TxReconciliationTracker& tracker, NodeId peer_id, bool is_peer_inbound)
+{
+    tracker.PreRegisterPeer(peer_id);
+    BOOST_REQUIRE(tracker.RegisterPeer(peer_id, is_peer_inbound, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+}
 
 BOOST_AUTO_TEST_CASE(RegisterPeerTest)
 {
@@ -89,6 +109,58 @@ BOOST_AUTO_TEST_CASE(ForgetPeerTest)
     BOOST_REQUIRE(tracker.IsPeerRegistered(peer_id0));
     tracker.ForgetPeer(peer_id0);
     BOOST_REQUIRE(!tracker.IsPeerRegistered(peer_id0));
+}
+
+BOOST_AUTO_TEST_CASE(AddToSetTest)
+{
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    FastRandomContext frc{/*fDeterministic=*/true};
+    const Wtxid wtxid{Wtxid::FromUint256(frc.rand256())};
+
+    // Adding to the set of a peer that is not registered, or just pre-registered, fails
+    BOOST_REQUIRE_EQUAL(tracker.AddToSet(peer_id0, wtxid).error().m_reason, ReconciliationError::NOT_FOUND);
+    tracker.PreRegisterPeer(peer_id0);
+    BOOST_REQUIRE_EQUAL(tracker.AddToSet(peer_id0, wtxid).error().m_reason, ReconciliationError::NOT_FOUND);
+
+    // Once the peer is registered, it works
+    BOOST_REQUIRE(tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+    BOOST_REQUIRE(tracker.AddToSet(peer_id0, wtxid).has_value());
+
+    // And it fails again once the peer is forgotten
+    tracker.ForgetPeer(peer_id0);
+    BOOST_REQUIRE_EQUAL(tracker.AddToSet(peer_id0, wtxid).error().m_reason, ReconciliationError::NOT_FOUND);
+
+    // The set can be filled up to MAX_RECONSET_SIZE
+    NodeId peer_id1 = 1;
+    AddRegisteredPeer(tracker, peer_id1, /*is_peer_inbound=*/true);
+    AddTxsToReconSet(tracker, peer_id1, MAX_RECONSET_SIZE, frc);
+    BOOST_REQUIRE_EQUAL(tracker.AddToSet(peer_id1, Wtxid::FromUint256(frc.rand256())).error().m_reason, ReconciliationError::FULL_RECON_SET);
+}
+
+BOOST_AUTO_TEST_CASE(TryRemovingFromSetTest)
+{
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    FastRandomContext frc{/*fDeterministic=*/true};
+    const Wtxid wtxid{Wtxid::FromUint256(frc.rand256())};
+
+    // Removing from the set of a peer that is not registered, or just pre-registered, fails
+    BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
+    tracker.PreRegisterPeer(peer_id0);
+    BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
+
+    // Once the peer is registered, only a transaction that is in the set can be removed, and only once
+    BOOST_REQUIRE(tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+    BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
+    BOOST_REQUIRE(tracker.AddToSet(peer_id0, wtxid).has_value());
+    BOOST_REQUIRE(tracker.TryRemovingFromSet(peer_id0, wtxid));
+    BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
+
+    // Removing fails once the peer is forgotten
+    BOOST_REQUIRE(tracker.AddToSet(peer_id0, wtxid).has_value());
+    tracker.ForgetPeer(peer_id0);
+    BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
