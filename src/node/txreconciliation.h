@@ -6,11 +6,13 @@
 #define BITCOIN_NODE_TXRECONCILIATION_H
 
 #include <net_types.h>
+#include <primitives/transaction_identifier.h>
 #include <util/expected.h>
 #include <util/not_null.h>
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace node {
 class TxReconciliationTrackerImpl;
@@ -27,6 +29,11 @@ enum class ReconciliationError
     FULL_RECON_SET,
     SHORTID_COLLISION,
     PROTOCOL_VIOLATION,
+};
+
+struct AddToSetError {
+    ReconciliationError m_reason;
+    std::optional<Wtxid> m_collision{};
 };
 
 /**
@@ -87,6 +94,19 @@ public:
      * After this, we won't be able to reconcile transactions with the peer.
      */
     void ForgetPeer(NodeId peer_id);
+
+    /**
+     * Step 1. Add a to-be-announced transaction to the local reconciliation set of the target peer
+     * so that it can be reconciled later.
+     * Returns an error if the wtxid cannot be added to the set.
+     */
+    util::Expected<void, AddToSetError> AddToSet(NodeId peer_id, const Wtxid& wtxid);
+
+    /**
+     * Before Step 2, we might want to remove a wtxid from the reconciliation set, for example if
+     * the peer just announced the transaction to us. Returns whether the wtxid was removed.
+     */
+    bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid);
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_H

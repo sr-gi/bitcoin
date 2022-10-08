@@ -13,6 +13,7 @@
 #include <util/log.h>
 
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <variant>
 
@@ -23,18 +24,41 @@ uint32_t TxReconciliationState::ComputeShortID(const Wtxid& wtxid) const
     return short_txid;
 }
 
-uint64_t TxReconciliationTrackerImpl::PreRegisterPeer(NodeId peer_id)
+std::optional<Wtxid> TxReconciliationState::FindByShortID(uint32_t short_id) const
+{
+    const auto iter = m_local_set.find(short_id);
+    if (iter == m_local_set.end()) return std::nullopt;
+    return iter->second;
+}
+
+bool TxReconciliationState::RemoveFromLocalSet(const Wtxid& wtxid)
+{
+    const auto it{m_local_set.find(ComputeShortID(wtxid))};
+    // A different transaction with the same short id is not the one to remove
+    if (it == m_local_set.end() || it->second != wtxid) return false;
+    m_local_set.erase(it);
+    return true;
+}
+
+TxReconciliationState* TxReconciliationTrackerImpl::GetRegisteredPeerState(NodeId peer_id)
+{
+    AssertLockHeld(m_txreconciliation_mutex);
+    auto salt_or_state = m_states.find(peer_id);
+    if (salt_or_state == m_states.end()) return nullptr;
+
+    return std::get_if<TxReconciliationState>(&salt_or_state->second);
+}
+
+void TxReconciliationTrackerImpl::PreRegisterPeer(NodeId peer_id, uint64_t local_salt)
 {
     AssertLockNotHeld(m_txreconciliation_mutex);
     LOCK(m_txreconciliation_mutex);
 
     LogDebug(BCLog::TXRECONCILIATION, "Pre-register peer=%d.", peer_id);
-    const uint64_t local_salt{FastRandomContext().rand64()};
 
     // We do this exactly once per peer (which are unique by NodeId, see GetNewNodeId) so it's
     // safe to assume we don't have this record yet.
     Assume(m_states.emplace(peer_id, local_salt).second);
-    return local_salt;
 }
 
 util::Expected<void, ReconciliationError> TxReconciliationTrackerImpl::RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version, uint64_t remote_salt)
@@ -83,13 +107,62 @@ void TxReconciliationTrackerImpl::ForgetPeer(NodeId peer_id)
     }
 }
 
+util::Expected<void, AddToSetError> TxReconciliationTrackerImpl::AddToSet(NodeId peer_id, const Wtxid& wtxid)
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+
+    auto peer_state = GetRegisteredPeerState(peer_id);
+    if (!peer_state) return util::Unexpected{AddToSetError{ReconciliationError::NOT_FOUND}};
+
+    const uint32_t short_id{peer_state->ComputeShortID(wtxid)};
+    if (const auto existing_wtxid{peer_state->FindByShortID(short_id)}) {
+        // Bypass if the wtxid is already in the set
+        if (*existing_wtxid == wtxid) {
+            LogDebug(BCLog::TXRECONCILIATION, "%s already in reconciliation set for peer=%d. Bypassing.", wtxid.ToString(), peer_id);
+            return {};
+        }
+        // Otherwise it is a different transaction with the same short id
+        return util::Unexpected{AddToSetError{ReconciliationError::SHORTID_COLLISION, *existing_wtxid}};
+    }
+
+    // Transactions which don't make it to the set due to the limit are announced via fanout
+    if (peer_state->m_local_set.size() >= MAX_RECONSET_SIZE) {
+        LogDebug(BCLog::TXRECONCILIATION, "Reconciliation set maximum size reached for peer=%d.", peer_id);
+        return util::Unexpected{AddToSetError{ReconciliationError::FULL_RECON_SET}};
+    }
+
+    peer_state->m_local_set.emplace(short_id, wtxid);
+    LogDebug(BCLog::TXRECONCILIATION, "Added %s to the reconciliation set for peer=%d. Now the set contains %i transactions.",
+        wtxid.ToString(), peer_id, peer_state->m_local_set.size());
+    return {};
+}
+
+bool TxReconciliationTrackerImpl::TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid)
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+
+    auto peer_state = GetRegisteredPeerState(peer_id);
+    if (!peer_state) return false;
+
+    const bool removed{peer_state->RemoveFromLocalSet(wtxid)};
+    if (removed) {
+        LogDebug(BCLog::TXRECONCILIATION, "Removed %s from the reconciliation set for peer=%d. Now the set contains %i transactions.",
+            wtxid.ToString(), peer_id, peer_state->m_local_set.size());
+    }
+    return removed;
+}
+
 TxReconciliationTracker::TxReconciliationTracker(uint32_t recon_version) : m_impl{std::make_unique<TxReconciliationTrackerImpl>(recon_version)} {}
 
 TxReconciliationTracker::~TxReconciliationTracker() = default;
 
 uint64_t TxReconciliationTracker::PreRegisterPeer(NodeId peer_id)
 {
-    return m_impl->PreRegisterPeer(peer_id);
+    const uint64_t local_salt{FastRandomContext().rand64()};
+    m_impl->PreRegisterPeer(peer_id, local_salt);
+    return local_salt;
 }
 
 util::Expected<void, ReconciliationError> TxReconciliationTracker::RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version, uint64_t remote_salt)
@@ -105,5 +178,15 @@ bool TxReconciliationTracker::IsPeerRegistered(NodeId peer_id) const
 void TxReconciliationTracker::ForgetPeer(NodeId peer_id)
 {
     m_impl->ForgetPeer(peer_id);
+}
+
+util::Expected<void, AddToSetError> TxReconciliationTracker::AddToSet(NodeId peer_id, const Wtxid& wtxid)
+{
+    return m_impl->AddToSet(peer_id, wtxid);
+}
+
+bool TxReconciliationTracker::TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid)
+{
+    return m_impl->TryRemovingFromSet(peer_id, wtxid);
 }
 } // namespace node

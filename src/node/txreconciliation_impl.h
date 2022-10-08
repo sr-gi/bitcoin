@@ -16,7 +16,10 @@
 #include <util/expected.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -25,6 +28,14 @@ namespace node {
 /** Static salt component used to compute short txids for sketch construction, see BIP-330. */
 inline const std::string RECON_STATIC_SALT = "Tx Relay Salting";
 inline const HashWriter RECON_SALT_HASHER = TaggedHash(RECON_STATIC_SALT);
+
+/**
+ * Maximum number of transactions in a peer's reconciliation set, to bound its memory use and the
+ * CPU spent computing sketches. Transactions that do not fit are announced via fanout instead.
+ * Honest sets should stay below it: at the default -txsendrate, the inventory rate limiter (see
+ * InvToSendBucket in net_processing.cpp) allows about 1540 transactions between two rounds.
+ */
+inline constexpr size_t MAX_RECONSET_SIZE = 2000;
 
 /**
  * Salt (specified by BIP-330) constructed from contributions from both peers. It is used
@@ -48,6 +59,14 @@ public:
      */
     bool m_we_initiate;
 
+    /**
+     * Transactions to announce to the peer through reconciliation instead of right away. The set
+     * is keyed by short ID, which is what sketches are computed over and what the peer uses to ask
+     * for the transactions it is missing. No two transactions in the set share a short ID.
+     * In case of a collision, both should be fanout.
+     */
+    std::map<uint32_t, Wtxid> m_local_set;
+
     TxReconciliationState(bool we_initiate, uint64_t k0, uint64_t k1) : m_we_initiate(we_initiate), m_hasher(k0, k1) {}
 
     /**
@@ -55,6 +74,12 @@ public:
      * Short IDs are salted with a link-specific constant value.
      */
     uint32_t ComputeShortID(const Wtxid& wtxid) const;
+
+    /** The transaction in the reconciliation set with the given short ID, if any. */
+    std::optional<Wtxid> FindByShortID(uint32_t short_id) const;
+
+    /** Remove a transaction from the local set. Returns whether it was there. */
+    bool RemoveFromLocalSet(const Wtxid& wtxid);
 
 private:
     /** Hasher used to compute salted short IDs, which are necessary for transaction reconciliations. */
@@ -79,14 +104,22 @@ public:
 
     explicit TxReconciliationTrackerImpl(uint32_t recon_version) : m_recon_version(recon_version) {}
 
-    uint64_t PreRegisterPeer(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+    void PreRegisterPeer(NodeId peer_id, uint64_t local_salt) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     util::Expected<void, ReconciliationError> RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version,
                                                            uint64_t remote_salt) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
+    /** For calls within this class use GetRegisteredPeerState instead. */
     bool IsPeerRegistered(NodeId peer_id) const EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     void ForgetPeer(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+    util::Expected<void, AddToSetError> AddToSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+    bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+private:
+    TxReconciliationState* GetRegisteredPeerState(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(m_txreconciliation_mutex);
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_IMPL_H
