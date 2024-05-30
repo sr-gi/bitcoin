@@ -17,6 +17,12 @@
 #include <variant>
 
 namespace node {
+uint32_t TxReconciliationState::ComputeShortID(const Wtxid& wtxid) const
+{
+    const uint32_t short_txid = 1 + (m_hasher(wtxid.ToUint256()) % 0xFFFFFFFF);
+    return short_txid;
+}
+
 TxReconciliationState* TxReconciliationTrackerImpl::GetRegisteredPeerState(NodeId peer_id)
 {
     AssertLockHeld(m_txreconciliation_mutex);
