@@ -7,8 +7,10 @@
 
 #include <node/txreconciliation.h>
 
+#include <crypto/siphash.h>
 #include <hash.h>
 #include <net.h>
+#include <primitives/transaction_identifier.h>
 #include <sync.h>
 #include <uint256.h>
 #include <util/expected.h>
@@ -46,15 +48,17 @@ public:
      */
     bool m_we_initiate;
 
-    /**
-     * TODO: These fields are public to ignore -Wunused-private-field. Make private once used in
-     * the following commits.
-     *
-     * These values are used to salt short IDs, which is necessary for transaction reconciliations.
-     */
-    uint64_t m_k0, m_k1;
+    TxReconciliationState(bool we_initiate, uint64_t k0, uint64_t k1) : m_we_initiate(we_initiate), m_hasher(k0, k1) {}
 
-    TxReconciliationState(bool we_initiate, uint64_t k0, uint64_t k1) : m_we_initiate(we_initiate), m_k0(k0), m_k1(k1) {}
+    /**
+     * Reconciliation sketches are computed over short transaction IDs.
+     * Short IDs are salted with a link-specific constant value.
+     */
+    uint32_t ComputeShortID(const Wtxid& wtxid) const;
+
+private:
+    /** Hasher used to compute salted short IDs, which are necessary for transaction reconciliations. */
+    PresaltedSipHasher m_hasher;
 };
 
 /** Actual implementation for TxReconciliationTracker's data structure. */

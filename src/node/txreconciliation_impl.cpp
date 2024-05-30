@@ -17,6 +17,12 @@
 #include <variant>
 
 namespace node {
+uint32_t TxReconciliationState::ComputeShortID(const Wtxid& wtxid) const
+{
+    const uint32_t short_txid = 1 + (m_hasher(wtxid.ToUint256()) % 0xFFFFFFFF);
+    return short_txid;
+}
+
 uint64_t TxReconciliationTrackerImpl::PreRegisterPeer(NodeId peer_id)
 {
     AssertLockNotHeld(m_txreconciliation_mutex);
@@ -55,7 +61,7 @@ util::Expected<void, ReconciliationError> TxReconciliationTrackerImpl::RegisterP
     LogDebug(BCLog::TXRECONCILIATION, "Register peer=%d (inbound=%i).", peer_id, is_peer_inbound);
 
     const uint256 full_salt{ComputeSalt(local_salt, remote_salt)};
-    peer_state->second = TxReconciliationState(!is_peer_inbound, full_salt.GetUint64(0), full_salt.GetUint64(1));
+    peer_state->second.emplace<TxReconciliationState>(!is_peer_inbound, full_salt.GetUint64(0), full_salt.GetUint64(1));
     return {};
 }
 
