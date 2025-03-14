@@ -4469,6 +4469,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                 if (!seen_hashes.insert(inv.hash).second) continue;
                 const GenTxid gtxid = ToGenTxid(inv);
                 AddKnownTx(peer, inv.hash);
+                if (m_txreconciliation && gtxid.IsWtxid()) m_txreconciliation->TryRemovingFromSet(pfrom.GetId(), std::get<Wtxid>(gtxid));
 
                 if (!m_chainman.IsInitialBlockDownload()) {
                     const bool fAlreadyHave{m_txdownloadman.AddTxAnnouncement(pfrom.GetId(), gtxid, current_time)};
@@ -4795,6 +4796,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
         const uint256& hash = peer.m_wtxid_relay ? wtxid.ToUint256() : txid.ToUint256();
         AddKnownTx(peer, hash);
+        if (m_txreconciliation) m_txreconciliation->TryRemovingFromSet(pfrom.GetId(), wtxid);
 
         if (m_tx_for_private_broadcast.MarkResolved(ptx)) {
             LogDebug(BCLog::PRIVBROADCAST, "Received our privately broadcast transaction (txid=%s) from the "
@@ -6471,6 +6473,12 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     }();
 
                     LOCK(tx_relay->m_bloom_filter_mutex);
+                    // We don't reconcile while in IBD, so transactions added to a reconciliation
+                    // set then would sit there unannounced, and mined ones would linger in it.
+                    // Fan out until we are synced instead.
+                    const bool reconcile_with_peer{m_txreconciliation && !m_chainman.IsInitialBlockDownload() &&
+                                                   m_txreconciliation->IsPeerRegistered(node.GetId())};
+
                     vInv.reserve(std::min<size_t>(MAX_INV_SZ, vInv.size() + inv_tx.size()));
                     for (auto& tx : inv_tx) {
                         // `TxRelay::m_tx_inventory_known_filter` contains either txids or wtxids
@@ -6484,13 +6492,24 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                             continue;
                         }
                         if (tx_relay->m_bloom_filter && !tx_relay->m_bloom_filter->IsRelevantAndUpdate(*tx)) continue;
-                        // Send
-                        vInv.push_back(inv);
-                        if (vInv.size() == MAX_INV_SZ) {
-                            MakeAndPushMessage(node, NetMsgType::INV, vInv);
-                            vInv.clear();
+
+                        auto add_to_inv_vec = [&](const CInv& inv) EXCLUSIVE_LOCKS_REQUIRED(tx_relay->m_tx_inventory_mutex) {
+                            vInv.push_back(inv);
+                            if (vInv.size() == MAX_INV_SZ) {
+                                MakeAndPushMessage(node, NetMsgType::INV, vInv);
+                                vInv.clear();
+                            }
+                            tx_relay->m_tx_inventory_known_filter.insert(inv.hash);
+                        };
+
+                        if (reconcile_with_peer) {
+                            Assume(inv.IsMsgWtx());
+                            // Try to add the transaction to the reconciliation set
+                            const auto result = m_txreconciliation->AddToSet(node.GetId(), Wtxid::FromUint256(inv.hash));
+                            if (result) continue;
                         }
-                        tx_relay->m_tx_inventory_known_filter.insert(inv.hash);
+                        // Send, also when adding to the reconciliation set failed
+                        add_to_inv_vec(inv);
                     }
                 }
         }
