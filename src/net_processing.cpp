@@ -6509,6 +6509,11 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                             if (error.has_value()) {
                                 // If adding fails, fanout instead
                                 reconcile = false;
+                                if (error.value().m_error == node::ReconciliationError::SHORTID_COLLISION) {
+                                    // If adding fails due to a collision, fanout the colliding transaction too
+                                    Assume(m_txreconciliation->TryRemovingFromSet(node.GetId(), error.value().GetCollision()));
+                                    add_to_inv_vec(CInv(MSG_WTX, error.value().GetCollision().ToUint256()));
+                                }
                             }
                         }
                         if (!reconcile) {

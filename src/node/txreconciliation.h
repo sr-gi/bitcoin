@@ -7,6 +7,7 @@
 
 #include <net_types.h>
 #include <primitives/transaction_identifier.h>
+#include <util/check.h>
 #include <util/not_null.h>
 
 #include <cstdint>
@@ -34,8 +35,16 @@ class AddToSetError
 {
 public:
     ReconciliationError m_error;
+    std::optional<Wtxid> m_collision;
 
-    explicit AddToSetError(ReconciliationError error) : m_error(error) {}
+    Wtxid GetCollision() const
+    {
+        Assume(m_collision.has_value());
+        return m_collision.value();
+    }
+
+    explicit AddToSetError(ReconciliationError error) : m_error(error), m_collision(std::nullopt) {}
+    explicit AddToSetError(ReconciliationError error, Wtxid collision) : m_error(error), m_collision(std::optional(collision)) {}
 };
 
 /**
