@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -88,6 +89,12 @@ public:
      */
     uint32_t ComputeShortID(const Wtxid& wtxid) const;
 
+    /**
+     * Look up the transaction in the peer's reconciliation set with the given short ID, if any.
+     * Adding a different transaction with the same short ID would be a collision.
+     */
+    std::optional<Wtxid> FindByShortID(uint32_t short_id) const;
+
 private:
     /** Hasher used to compute salted short IDs, which are necessary for transaction reconciliations. */
     PresaltedSipHasher m_hasher;
@@ -111,7 +118,7 @@ public:
 
     explicit TxReconciliationTrackerImpl(uint32_t recon_version) : m_recon_version(recon_version) {}
 
-    uint64_t PreRegisterPeer(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+    uint64_t PreRegisterPeer(NodeId peer_id, uint64_t local_salt) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     util::Expected<void, ReconciliationError> RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version,
                                                            uint64_t remote_salt) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);

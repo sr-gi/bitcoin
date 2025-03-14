@@ -13,6 +13,7 @@
 #include <util/log.h>
 
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <variant>
 
@@ -21,6 +22,13 @@ uint32_t TxReconciliationState::ComputeShortID(const Wtxid& wtxid) const
 {
     const uint32_t short_txid = 1 + (m_hasher(wtxid.ToUint256()) % 0xFFFFFFFF);
     return short_txid;
+}
+
+std::optional<Wtxid> TxReconciliationState::FindByShortID(uint32_t short_id) const
+{
+    const auto iter = m_short_id_mapping.find(short_id);
+    if (iter == m_short_id_mapping.end()) return std::nullopt;
+    return iter->second;
 }
 
 TxReconciliationState* TxReconciliationTrackerImpl::GetRegisteredPeerState(NodeId peer_id)
@@ -32,13 +40,12 @@ TxReconciliationState* TxReconciliationTrackerImpl::GetRegisteredPeerState(NodeI
     return std::get_if<TxReconciliationState>(&salt_or_state->second);
 }
 
-uint64_t TxReconciliationTrackerImpl::PreRegisterPeer(NodeId peer_id)
+uint64_t TxReconciliationTrackerImpl::PreRegisterPeer(NodeId peer_id, uint64_t local_salt)
 {
     AssertLockNotHeld(m_txreconciliation_mutex);
     LOCK(m_txreconciliation_mutex);
 
     LogDebug(BCLog::TXRECONCILIATION, "Pre-register peer=%d.", peer_id);
-    const uint64_t local_salt{FastRandomContext().rand64()};
 
     // We do this exactly once per peer (which are unique by NodeId, see GetNewNodeId) so it's
     // safe to assume we don't have this record yet.
@@ -100,16 +107,27 @@ util::Expected<void, AddToSetError> TxReconciliationTrackerImpl::AddToSet(NodeId
     auto peer_state = GetRegisteredPeerState(peer_id);
     if (!peer_state) return util::Unexpected{AddToSetError(ReconciliationError::NOT_FOUND)};
 
+    // Bypass if the wtxid is already in the set
+    if (peer_state->m_local_set.contains(wtxid)) {
+        LogDebug(BCLog::TXRECONCILIATION, "%s already in reconciliation set for peer=%d. Bypassing.", wtxid.ToString(), peer_id);
+        return {};
+    }
+
+    // Make sure there is no short id collision between the wtxid we are trying to add
+    // and any existing one in the reconciliation set
+    const uint32_t short_id{peer_state->ComputeShortID(wtxid)};
+    if (const auto collision{peer_state->FindByShortID(short_id)}) {
+        return util::Unexpected{AddToSetError(ReconciliationError::SHORTID_COLLISION, *collision)};
+    }
+
     // Transactions which don't make it to the set due to the limit are announced via fanout.
     if (peer_state->m_local_set.size() >= MAX_RECONSET_SIZE) {
         LogDebug(BCLog::TXRECONCILIATION, "Reconciliation set maximum size reached for peer=%d.", peer_id);
         return util::Unexpected{AddToSetError(ReconciliationError::FULL_RECON_SET)};
     }
 
-    // The caller currently keeps track of the per-peer transaction announcements, so it
-    // should not attempt to add same tx to the set twice. However, if that happens, we will
-    // simply ignore it.
     if (peer_state->m_local_set.insert(wtxid).second) {
+        peer_state->m_short_id_mapping.emplace(short_id, wtxid);
         LogDebug(BCLog::TXRECONCILIATION, "Added %s to the reconciliation set for peer=%d. Now the set contains %i transactions.",
             wtxid.ToString(), peer_id, peer_state->m_local_set.size());
     }
@@ -126,6 +144,7 @@ bool TxReconciliationTrackerImpl::TryRemovingFromSet(NodeId peer_id, const Wtxid
 
     const bool removed = peer_state->m_local_set.erase(wtxid) > 0;
     if (removed) {
+        peer_state->m_short_id_mapping.erase(peer_state->ComputeShortID(wtxid));
         LogDebug(BCLog::TXRECONCILIATION, "Removed %s from the reconciliation set for peer=%d. Now the set contains %i transactions.",
             wtxid.ToString(), peer_id, peer_state->m_local_set.size());
     }
@@ -139,7 +158,8 @@ TxReconciliationTracker::~TxReconciliationTracker() = default;
 
 uint64_t TxReconciliationTracker::PreRegisterPeer(NodeId peer_id)
 {
-    return m_impl->PreRegisterPeer(peer_id);
+    const uint64_t local_salt{FastRandomContext().rand64()};
+    return m_impl->PreRegisterPeer(peer_id, local_salt);
 }
 
 util::Expected<void, ReconciliationError> TxReconciliationTracker::RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version, uint64_t remote_salt)

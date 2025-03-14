@@ -7,11 +7,13 @@
 
 #include <net_types.h>
 #include <primitives/transaction_identifier.h>
+#include <util/check.h>
 #include <util/expected.h>
 #include <util/not_null.h>
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace node {
 class TxReconciliationTrackerImpl;
@@ -34,8 +36,16 @@ class AddToSetError
 {
 public:
     ReconciliationError m_reason;
+    std::optional<Wtxid> m_collision;
 
-    explicit AddToSetError(ReconciliationError reason) : m_reason(reason) {}
+    Wtxid GetCollision() const
+    {
+        Assume(m_collision.has_value());
+        return m_collision.value();
+    }
+
+    explicit AddToSetError(ReconciliationError reason) : m_reason(reason), m_collision(std::nullopt) {}
+    explicit AddToSetError(ReconciliationError reason, Wtxid collision) : m_reason(reason), m_collision(std::optional(collision)) {}
 };
 
 /**

@@ -6507,6 +6507,12 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                             // Try to add the transaction to the reconciliation set
                             const auto result = m_txreconciliation->AddToSet(node.GetId(), Wtxid::FromUint256(inv.hash));
                             if (result) continue;
+
+                            // If adding fails due to a collision, fanout the colliding transaction too
+                            if (result.error().m_reason == node::ReconciliationError::SHORTID_COLLISION) {
+                                Assume(m_txreconciliation->TryRemovingFromSet(node.GetId(), result.error().GetCollision()));
+                                add_to_inv_vec(CInv(MSG_WTX, result.error().GetCollision().ToUint256()));
+                            }
                         }
                         // Send, also when adding to the reconciliation set failed
                         add_to_inv_vec(inv);
