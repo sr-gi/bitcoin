@@ -2,15 +2,115 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <net.h>
+#include <net_processing.h>
 #include <node/txreconciliation.h>
 #include <node/txreconciliation_impl.h>
+#include <protocol.h>
+#include <tinyformat.h>
 
 #include <test/util/common.h>
+#include <test/util/logging.h>
+#include <test/util/net.h>
 #include <test/util/setup_common.h>
+#include <test/util/time.h>
+#include <test/util/txmempool.h>
+#include <test/util/validation.h>
 
 #include <boost/test/unit_test.hpp>
 
 using namespace node;
+
+/** Testing setup with transaction reconciliation enabled, for the tests that drive
+ *  announcements through PeerManager rather than the tracker directly. */
+struct TxReconciliationRelaySetup : public TestingSetup {
+    ConnmanTestMsg& m_connman{static_cast<ConnmanTestMsg&>(*m_node.connman)};
+
+    TxReconciliationRelaySetup()
+        : TestingSetup{ChainType::REGTEST,
+                       TestOpts{.extra_args = {"-txreconciliation", "-txsendrate=1000"}}}
+    {
+        // We don't reconcile during IBD, so jump out of it to be able to test reconciliation.
+        static_cast<TestChainstateManager&>(*m_node.chainman).JumpOutOfIbd();
+    }
+
+    ~TxReconciliationRelaySetup()
+    {
+        for (CNode* node : m_connman.TestNodes()) m_node.peerman->FinalizeNode(*node);
+        m_connman.ClearTestNodes();
+    }
+
+    /** Create an inbound peer and add it to the connection manager. */
+    CNode* NewInboundNode(NodeId id)
+    {
+        auto* node{new CNode{id,
+                               /*sock=*/nullptr,
+                               CAddress{},
+                               /*nKeyedNetGroupIn=*/0,
+                               /*nLocalHostNonceIn=*/0,
+                               CAddress{},
+                               /*addrNameIn=*/"",
+                               ConnectionType::INBOUND,
+                               /*inbound_onion=*/false,
+                               /*network_key=*/0}};
+        m_connman.AddTestNode(*node);
+        return node;
+    }
+
+    /** Connect an inbound peer and complete a reconciliation handshake with it. */
+    CNode& AddReconciliationPeer(NodeId id) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex)
+    {
+        auto* node{NewInboundNode(id)};
+
+        // Exchange VERSION only: the peer has to send its SENDTXRCNCL before VERACK
+        m_connman.Handshake(*node, /*successfully_connected=*/false,
+                            ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                            ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                            PROTOCOL_VERSION, /*relay_txs=*/true);
+
+        m_connman.ReceiveMsgFrom(*node, NetMsg::Make(NetMsgType::WTXIDRELAY));
+        m_connman.ReceiveMsgFrom(*node, NetMsg::Make(NetMsgType::SENDTXRCNCL, TXRECONCILIATION_VERSION, /*salt=*/uint64_t{1}));
+        m_connman.ReceiveMsgFrom(*node, NetMsg::Make(NetMsgType::VERACK));
+        node->fPauseSend = false;
+        for (int i = 0; i < 3; ++i) m_connman.ProcessMessagesOnce(*node);
+        BOOST_REQUIRE(node->fSuccessfullyConnected);
+        m_node.peerman->SendMessages(*node);
+        m_connman.FlushSendBuffer(*node);
+        return *node;
+    }
+
+    /** Add a transaction to the mempool and queue it for relay, as accepting it would. */
+    void SubmitTx(const CTransactionRef& tx)
+    {
+        {
+            LOCK2(cs_main, m_node.mempool->cs);
+            TryAddToMempool(*m_node.mempool, TestMemPoolEntryHelper{}.Sequence(m_node.mempool->GetAndIncrementSequence()).FromTx(tx));
+        }
+        m_node.peerman->InitiateTxBroadcastToAll(tx->GetWitnessHash());
+    }
+
+    /** Put n random transactions in the mempool and let the node get to announcing them to the peer. */
+    std::vector<CTransactionRef> AnnounceNewTxs(CNode& peer, size_t n, FakeNodeClock& clock) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex)
+    {
+        std::vector<CTransactionRef> txs;
+        txs.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            CMutableTransaction mtx;
+            // A distinct input per transaction, so that they don't conflict
+            mtx.vin.emplace_back(Txid::FromUint256(m_rng.rand256()), 0);
+            mtx.vout.emplace_back(/*nValueIn=*/1000, CScript{});
+            txs.push_back(MakeTransactionRef(mtx));
+            SubmitTx(txs.back());
+        }
+        // Announcements wait on the rate limiter and on a randomized trickle timer. A few seconds
+        // are enough; the rest is margin.
+        for (int i = 0; i < 60; ++i) {
+            clock += 1s;
+            m_node.peerman->SendMessages(peer);
+        }
+        return txs;
+    }
+};
 
 BOOST_FIXTURE_TEST_SUITE(txreconciliation_tests, BasicTestingSetup)
 
@@ -196,6 +296,54 @@ BOOST_AUTO_TEST_CASE(TryRemovingFromSetTest)
     // Removing fails once the peer is forgotten
     tracker.ForgetPeer(peer_id0);
     BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
+}
+
+// Once a peer's reconciliation set is full, further transactions have to be fanned out instead.
+BOOST_FIXTURE_TEST_CASE(AnnounceTxsFullReconciliationSet, TxReconciliationRelaySetup)
+{
+    // Make sure none of the transactions we create have collisions by using a known seed
+    SeedRandomForTest(SeedRand::ZEROS);
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    FakeNodeClock clock{};
+    CNode& recon{AddReconciliationPeer(0)};
+
+    int invs_sent{0};
+    DebugLogHelper inv_counter{"sending inv", [&](const std::string* s) {
+        if (s) ++invs_sent;
+        return false;
+    }};
+
+    // Fill the set. Nothing is announced.
+    {
+        ASSERT_DEBUG_LOG(strprintf("Now the set contains %i transactions", MAX_RECONSET_SIZE));
+        AnnounceNewTxs(recon, MAX_RECONSET_SIZE, clock);
+    }
+    BOOST_CHECK_EQUAL(invs_sent, 0);
+
+    // The next one no longer fits in the set, so it is announced
+    {
+        ASSERT_DEBUG_LOG("Reconciliation set maximum size reached");
+        AnnounceNewTxs(recon, 1, clock);
+    }
+    BOOST_CHECK_EQUAL(invs_sent, 1);
+    BOOST_CHECK(!recon.fDisconnect);
+}
+
+// While in IBD we don't reconcile, so transactions are announced right away.
+BOOST_FIXTURE_TEST_CASE(AnnounceTxsDuringIBD, TxReconciliationRelaySetup)
+{
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    FakeNodeClock clock{};
+    CNode& recon{AddReconciliationPeer(0)};
+    static_cast<TestChainstateManager&>(*m_node.chainman).ResetIbd();
+
+    int invs_sent{0};
+    DebugLogHelper inv_counter{"sending inv", [&](const std::string* s) {
+        if (s) ++invs_sent;
+        return false;
+    }};
+    AnnounceNewTxs(recon, 1, clock);
+    BOOST_CHECK_EQUAL(invs_sent, 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
