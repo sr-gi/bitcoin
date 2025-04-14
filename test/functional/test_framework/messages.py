@@ -162,7 +162,6 @@ def deser_uint256(f):
 def ser_uint256(u):
     return u.to_bytes(32, 'little')
 
-
 def uint256_from_str(s):
     return int.from_bytes(s[:32], 'little')
 
@@ -1975,6 +1974,64 @@ class msg_reqtxrcncl:
     def __repr__(self):
         return "msg_reqtxrcncl(set_size=%lu, q=%lu)" %\
             (self.set_size, self.q)
+
+class msg_sketch:
+    __slots__ = ("skdata",)
+    msgtype = b"sketch"
+
+    def __init__(self, skdata=b""):
+        self.skdata = skdata
+
+    def deserialize(self, f):
+        self.skdata = deser_string(f)
+
+    def serialize(self):
+        r = b""
+        r += ser_string(self.skdata)
+        return r
+
+    def __repr__(self):
+        return "msg_sketch(sketch_size=%i)" % (len(self.skdata))
+
+class msg_reqsketchext:
+    __slots__ = ()
+    msgtype = b"reqsketchext"
+
+    def __init__(self):
+        return
+
+    def deserialize(self, f):
+        return
+
+    def serialize(self):
+        r = b""
+        return r
+
+    def __repr__(self):
+        return "msg_reqsketchext"
+
+class msg_reconcildiff:
+    __slots__ = ("success", "ask_shortids")
+    msgtype = b"reconcildiff"
+
+    def __init__(self, success=0, ask_shortids=None):
+        self.success = success
+        self.ask_shortids = ask_shortids if ask_shortids is not None else []
+
+    def deserialize(self, f):
+        self.success = int.from_bytes(f.read(1), "little")
+        self.ask_shortids = [int.from_bytes(f.read(4), "little") for _ in range(deser_compact_size(f))]
+
+    def serialize(self):
+        r = b""
+        r += self.success.to_bytes(1, "little")
+        r += ser_compact_size(len(self.ask_shortids))
+        for short_id in self.ask_shortids:
+            r += short_id.to_bytes(4, "little")
+        return r
+
+    def __repr__(self):
+        return "msg_reconcildiff(success=%i,ask_shortids=%i)" % (self.success, len(self.ask_shortids))
 
 class TestFrameworkScript(unittest.TestCase):
     def test_addrv2_encode_decode(self):
