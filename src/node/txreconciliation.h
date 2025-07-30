@@ -5,12 +5,14 @@
 #ifndef BITCOIN_NODE_TXRECONCILIATION_H
 #define BITCOIN_NODE_TXRECONCILIATION_H
 
-#include <net.h>
-#include <sync.h>
+#include <net_types.h>
 #include <util/not_null.h>
 
 #include <memory>
 #include <tuple>
+
+namespace node {
+class TxReconciliationTrackerImpl;
 
 /** Supported transaction reconciliation protocol version */
 inline constexpr uint32_t TXRECONCILIATION_VERSION{1};
@@ -52,8 +54,7 @@ enum class ReconciliationRegisterResult {
 class TxReconciliationTracker
 {
 private:
-    class Impl;
-    const util::NotNullUniquePtr<Impl> m_impl;
+    const util::NotNullUniquePtr<TxReconciliationTrackerImpl> m_impl;
 
 public:
     explicit TxReconciliationTracker(uint32_t recon_version);
@@ -86,5 +87,5 @@ public:
      */
     bool IsPeerRegistered(NodeId peer_id) const;
 };
-
+} // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_H
