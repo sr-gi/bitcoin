@@ -8,8 +8,8 @@
 #include <net_types.h>
 #include <util/not_null.h>
 
+#include <cstdint>
 #include <memory>
-#include <tuple>
 
 namespace node {
 class TxReconciliationTrackerImpl;
@@ -17,7 +17,8 @@ class TxReconciliationTrackerImpl;
 /** Supported transaction reconciliation protocol version */
 inline constexpr uint32_t TXRECONCILIATION_VERSION{1};
 
-enum class ReconciliationRegisterResult {
+enum class ReconciliationRegisterResult
+{
     NOT_FOUND,
     SUCCESS,
     ALREADY_REGISTERED,
@@ -26,9 +27,9 @@ enum class ReconciliationRegisterResult {
 
 /**
  * Transaction reconciliation is a way for nodes to efficiently announce transactions.
- * This object keeps track of all txreconciliation-related communications with the peers.
+ * This class keeps track of all txreconciliation-related communications with the peers.
  * The high-level protocol is:
- * 0.  Txreconciliation protocol handshake.
+ * 0.  txreconciliation protocol handshake.
  * 1.  Once we receive a new transaction, add it to the set instead of announcing immediately.
  * 2.  At regular intervals, a txreconciliation initiator requests a sketch from a peer, where a
  *     sketch is a compressed representation of short form IDs of the transactions in their set.
@@ -40,8 +41,8 @@ enum class ReconciliationRegisterResult {
  *     - If extension succeeds (a larger sketch is sufficient), see SUCCESS below.
  *     - If extension fails (a larger sketch is insufficient), see FAILURE below.
  *
- * SUCCESS. The initiator knows full symmetrical difference and can request what the initiator is
- *          missing and announce to the peer what the peer is missing.
+ * SUCCESS. The initiator knows the full symmetrical difference and can request what the initiator
+ *          is missing and announce to the peer what the peer is missing.
  *
  * FAILURE. The initiator notifies the peer about the failure and announces all transactions from
  *          the corresponding set. Once the peer received the failure notification, the peer
@@ -51,9 +52,7 @@ enum class ReconciliationRegisterResult {
  * changes (sketch extensions instead of bisections, and an extra INV exchange round), both
  * are motivated in BIP-330.
  */
-class TxReconciliationTracker
-{
-private:
+class TxReconciliationTracker {
     const util::NotNullUniquePtr<TxReconciliationTrackerImpl> m_impl;
 
 public:
@@ -73,19 +72,16 @@ public:
      * Step 0. Once the peer agreed to reconcile txs with us, generate the state required to track
      * ongoing reconciliations. Must be called only after pre-registering the peer and only once.
      */
-    ReconciliationRegisterResult RegisterPeer(NodeId peer_id, bool is_peer_inbound,
-                                              uint32_t peer_recon_version, uint64_t remote_salt);
+    ReconciliationRegisterResult RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version, uint64_t remote_salt);
+
+    /** Check if a peer is registered to reconcile transactions with us. */
+    bool IsPeerRegistered(NodeId peer_id) const;
 
     /**
      * Attempts to forget txreconciliation-related state of the peer (if we previously stored any).
      * After this, we won't be able to reconcile transactions with the peer.
      */
     void ForgetPeer(NodeId peer_id);
-
-    /**
-     * Check if a peer is registered to reconcile transactions with us.
-     */
-    bool IsPeerRegistered(NodeId peer_id) const;
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_H
