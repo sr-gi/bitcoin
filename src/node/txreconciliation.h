@@ -6,6 +6,7 @@
 #define BITCOIN_NODE_TXRECONCILIATION_H
 
 #include <net_types.h>
+#include <util/expected.h>
 #include <util/not_null.h>
 
 #include <cstdint>
@@ -17,11 +18,14 @@ class TxReconciliationTrackerImpl;
 /** Supported transaction reconciliation protocol version */
 inline constexpr uint32_t TXRECONCILIATION_VERSION{1};
 
-enum class ReconciliationRegisterResult
+enum class ReconciliationError
 {
     NOT_FOUND,
-    SUCCESS,
     ALREADY_REGISTERED,
+    WRONG_PHASE,
+    WRONG_ROLE,
+    FULL_RECON_SET,
+    SHORTID_COLLISION,
     PROTOCOL_VIOLATION,
 };
 
@@ -71,8 +75,9 @@ public:
     /**
      * Step 0. Once the peer agreed to reconcile txs with us, generate the state required to track
      * ongoing reconciliations. Must be called only after pre-registering the peer and only once.
+     * Returns an error if the registering process fails for any reason.
      */
-    ReconciliationRegisterResult RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version, uint64_t remote_salt);
+    util::Expected<void, ReconciliationError> RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version, uint64_t remote_salt);
 
     /** Check if a peer is registered to reconcile transactions with us. */
     bool IsPeerRegistered(NodeId peer_id) const;
