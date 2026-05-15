@@ -36,9 +36,9 @@ class PeerNoVerack(P2PInterface):
         if message.nVersion >= 70016 and self.wtxidrelay:
             self.send_without_ping(msg_wtxidrelay())
 
-# With the -maxconnections=76 the test framework sets there are 65 inbound slots, half of which
+# With the -maxconnections=76 the test framework sets there are 61 inbound slots, half of which
 # may relay transactions.
-MAX_TX_RELAY_INBOUND_PEERS = 32
+MAX_TX_RELAY_INBOUND_PEERS = 30
 # The node allows up to 30 inbound reconciliation peers, but no more than a third of its
 # tx-relaying inbound slots (see MaxInboundReconciliationPeers in net_processing.cpp).
 MAX_INBOUND_RECONCILIATION_PEERS = MAX_TX_RELAY_INBOUND_PEERS // 3
