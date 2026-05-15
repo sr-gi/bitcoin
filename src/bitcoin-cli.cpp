@@ -453,6 +453,7 @@ private:
     std::string ConnectionTypeForNetinfo(const std::string& conn_type) const
     {
         if (conn_type == "outbound-full-relay") return "full";
+        if (conn_type == "outbound-reconciliation") return "recon";
         if (conn_type == "block-relay-only") return "block";
         if (conn_type == "manual" || conn_type == "feeler") return conn_type;
         if (conn_type == "addr-fetch") return "addr";
@@ -704,6 +705,7 @@ public:
         "           \"out\" - outbound connections are those initiated by us\n"
         "  type     Type of peer connection\n"
         "           \"full\"   - full relay, the default\n"
+        "           \"recon\"  - reconciliation; like full relay but exchanges transactions via reconciliation (BIP 330)\n"
         "           \"block\"  - block relay; like full relay but does not relay transactions or addresses\n"
         "           \"manual\" - peer we manually added using RPC addnode or the -addnode/-connect config options\n"
         "           \"feeler\" - short-lived connection for testing addresses\n"

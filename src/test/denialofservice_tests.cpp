@@ -303,6 +303,44 @@ BOOST_FIXTURE_TEST_CASE(block_relay_only_eviction, OutboundTest)
     connman->ClearTestNodes();
 }
 
+// Reconciliation peers do not count towards network coverage: our only full-relay connection to a
+// network is protected from eviction even if we also have a reconciliation peer in that network.
+BOOST_FIXTURE_TEST_CASE(reconciliation_peers_do_not_cover_networks, OutboundTest)
+{
+    NodeId id{0};
+    FakeNodeClock clock{};
+    auto connman = std::make_unique<ConnmanTestMsg>(0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params());
+    auto peerLogic = PeerManager::make(*connman, *m_node.addrman, nullptr, *m_node.chainman, *m_node.mempool, *m_node.warnings, {});
+
+    constexpr auto MINIMUM_CONNECT_TIME{30s};
+    CConnman::Options options;
+    options.m_max_automatic_connections = DEFAULT_MAX_PEER_CONNECTIONS;
+    options.m_max_outbound_reconciliation = MAX_OUTBOUND_RECONCILIATION_CONNECTIONS;
+    connman->Init(options);
+
+    std::vector<CNode*> vNodes;
+    for (int i = 0; i < MAX_OUTBOUND_FULL_RELAY_CONNECTIONS; ++i) {
+        AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::OUTBOUND_FULL_RELAY);
+    }
+    CNode* youngest_ipv4{vNodes.back()};
+    AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::OUTBOUND_RECONCILIATION, /*onion_peer=*/true);
+    // One full-relay peer over the limit. Being the youngest, it is the one to evict.
+    AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::OUTBOUND_FULL_RELAY, /*onion_peer=*/true);
+    CNode* onion_full_relay{vNodes.back()};
+
+    clock += MINIMUM_CONNECT_TIME + 1s;
+    peerLogic->CheckForStaleTipAndEvictPeers();
+
+    // It is our only full-relay connection to its network, so the next youngest goes instead
+    BOOST_CHECK(onion_full_relay->fDisconnect == false);
+    BOOST_CHECK(youngest_ipv4->fDisconnect == true);
+
+    for (const CNode* node : vNodes) {
+        peerLogic->FinalizeNode(*node);
+    }
+    connman->ClearTestNodes();
+}
+
 BOOST_AUTO_TEST_CASE(peer_discouragement)
 {
     LOCK(NetEventsInterface::g_msgproc_mutex);
