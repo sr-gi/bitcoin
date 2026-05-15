@@ -25,6 +25,7 @@ class P2PConnectionLimits(BitcoinTestFramework):
 
     def run_test(self):
         self.test_inbound_limits()
+        self.test_reconciliation_outbound_slots()
 
     def create_blocks_only_version(self):
         no_txrelay_version_msg = msg_version()
@@ -42,6 +43,26 @@ class P2PConnectionLimits(BitcoinTestFramework):
         version_msg.nServices = 0
         version_msg.relay = 0
         return version_msg
+
+    def check_single_inbound_slot(self):
+        node = self.nodes[0]
+        # Blocks-only peers, so that the limit on tx-relaying inbound peers does not get in the way
+        peer = node.add_p2p_connection(P2PInterface(), send_version=False, wait_for_verack=False)
+        peer.send_without_ping(self.create_blocks_only_version())
+        peer.wait_for_verack()
+        with node.assert_debug_log(['failed to find an eviction candidate - connection dropped (full)'], timeout=2):
+            node.add_p2p_connection(P2PInterface(), send_version=False, wait_for_verack=False, expect_success=False)
+        self.wait_until(lambda: len(node.getpeerinfo()) == 1)
+
+    def test_reconciliation_outbound_slots(self):
+        self.log.info('Test that outbound reconciliation slots are taken out of the inbound ones')
+        # 11 slots for the usual outbound connections plus 4 for reconciliation ones leave 1 inbound slot
+        self.restart_node(0, ['-maxconnections=16', '-txreconciliation'])
+        self.check_single_inbound_slot()
+
+        self.log.info('Test that there are no outbound reconciliation slots under -blocksonly')
+        self.restart_node(0, ['-maxconnections=12', '-txreconciliation', '-blocksonly'])
+        self.check_single_inbound_slot()
 
     def test_inbound_limits(self):
         node = self.nodes[0]
