@@ -36,6 +36,13 @@ class PeerNoVerack(P2PInterface):
         if message.nVersion >= 70016 and self.wtxidrelay:
             self.send_without_ping(msg_wtxidrelay())
 
+# With the -maxconnections=76 the test framework sets there are 65 inbound slots, half of which
+# may relay transactions.
+MAX_TX_RELAY_INBOUND_PEERS = 32
+# The node allows up to 30 inbound reconciliation peers, but no more than a third of its
+# tx-relaying inbound slots (see MaxInboundReconciliationPeers in net_processing.cpp).
+MAX_INBOUND_RECONCILIATION_PEERS = MAX_TX_RELAY_INBOUND_PEERS // 3
+
 class SendTxrcnclReceiver(P2PInterface):
     def __init__(self):
         super().__init__()
@@ -43,6 +50,20 @@ class SendTxrcnclReceiver(P2PInterface):
 
     def on_sendtxrcncl(self, message):
         self.sendtxrcncl_msg_received = message
+
+
+class SendTxrcnclNegotiator(SendTxrcnclReceiver):
+    """Negotiates reconciliation. If send_verack is False, it never completes the handshake."""
+    def __init__(self, send_verack=True):
+        super().__init__()
+        self.send_verack = send_verack
+
+    def on_version(self, message):
+        self.send_version()
+        self.send_without_ping(msg_wtxidrelay())
+        self.send_without_ping(create_sendtxrcncl_msg())
+        if self.send_verack:
+            self.send_without_ping(msg_verack())
 
 
 class P2PFeelerReceiver(SendTxrcnclReceiver):
@@ -71,6 +92,21 @@ class SendTxRcnclTest(BitcoinTestFramework):
         self.num_nodes = 1
         self.extra_args = [['-txreconciliation']]
 
+    def add_inbound_negotiator(self, *, send_verack=True, wait_for_verack=True):
+        return self.nodes[0].add_p2p_connection(SendTxrcnclNegotiator(send_verack), send_version=True, wait_for_verack=wait_for_verack)
+
+    def add_regular_peers_up_to_tx_relay_capacity(self):
+        """Inbound peers that do not negotiate reconciliation, to use up the tx-relay capacity
+        that MAX_INBOUND_RECONCILIATION_PEERS reconciliation peers leave."""
+        return [self.nodes[0].add_p2p_connection(SendTxrcnclReceiver())
+                for _ in range(MAX_TX_RELAY_INBOUND_PEERS - MAX_INBOUND_RECONCILIATION_PEERS)]
+
+    def disconnect_p2ps_and_wait_for_slots(self):
+        # Slots are released when a peer is finalized, which may happen after disconnect_p2ps returns
+        finalized = [f"Cleared nodestate for peer={peer['id']}\n" for peer in self.nodes[0].getpeerinfo()]
+        with self.nodes[0].assert_debug_log(finalized, timeout=30):
+            self.nodes[0].disconnect_p2ps()
+
     def run_test(self):
         # Check everything concerning *sending* SENDTXRCNCL
         # First, *sending* to *inbound*.
@@ -79,6 +115,34 @@ class SendTxRcnclTest(BitcoinTestFramework):
         assert peer.sendtxrcncl_msg_received
         assert_equal(peer.sendtxrcncl_msg_received.version, 1)
         self.nodes[0].disconnect_p2ps()
+
+        self.log.info('Inbound peers that negotiate reconciliation take a slot, up to the limit')
+        peers = [self.add_inbound_negotiator() for _ in range(MAX_INBOUND_RECONCILIATION_PEERS)]
+        # With no slots left, peers are still offered reconciliation. Those that do not negotiate
+        # are accepted as regular peers.
+        regular_peers = self.add_regular_peers_up_to_tx_relay_capacity()
+        assert all(peer.sendtxrcncl_msg_received for peer in regular_peers)
+        # One that negotiates is disconnected, since the negotiation cannot be undone
+        with self.nodes[0].assert_debug_log(['no inbound reconciliation slots left']):
+            self.add_inbound_negotiator(wait_for_verack=False).wait_for_disconnect()
+        # No other peer is affected, even with no tx-relay capacity left: a peer we disconnect
+        # does not evict anyone
+        for peer in peers + regular_peers:
+            peer.sync_with_ping()
+        self.disconnect_p2ps_and_wait_for_slots()
+
+        self.log.info('Slots are released on disconnection, and not taken before the handshake completes')
+        # These negotiate reconciliation but withhold VERACK, so they must not take any slot
+        stalling_peers = []
+        for _ in range(MAX_INBOUND_RECONCILIATION_PEERS):
+            with self.nodes[0].assert_debug_log(['Register peer='], timeout=30):
+                stalling_peers.append(self.add_inbound_negotiator(send_verack=False, wait_for_verack=False))
+        # Every slot is available, including the ones the peers of the previous case held
+        peers = [self.add_inbound_negotiator() for _ in range(MAX_INBOUND_RECONCILIATION_PEERS)]
+        for peer in peers:
+            peer.sync_with_ping()
+        assert all(peer.is_connected for peer in stalling_peers)
+        self.disconnect_p2ps_and_wait_for_slots()
 
         self.log.info('SENDTXRCNCL should be sent before VERACK')
         peer = self.nodes[0].add_p2p_connection(PeerTrackMsgOrder(), send_version=True, wait_for_verack=True)

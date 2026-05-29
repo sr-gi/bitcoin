@@ -286,6 +286,8 @@ struct Peer {
 
     /** Whether this peer relays txs via wtxid */
     std::atomic<bool> m_wtxid_relay{false};
+    /** Whether this (inbound) peer holds one of our inbound reconciliation slots. */
+    std::atomic<bool> m_has_inbound_reconciliation_slot{false};
     /** The feerate in the most recent BIP133 `feefilter` message sent to the peer.
      *  It is *not* a p2p protocol violation for the peer to send us
      *  transactions with a lower fee rate than this. See BIP133. */
@@ -923,6 +925,21 @@ private:
      * punished if the block is invalid.
      */
     std::map<uint256, std::pair<NodeId, bool>> mapBlockSource GUARDED_BY(cs_main);
+
+    // TODO: 30 and 1/3 are magic numbers. Increase the number of inbounds and reserve that for
+    // reconciliation peers.
+    /** Maximum number of inbound reconciliation peers. */
+    static constexpr int MAX_INBOUND_RECONCILIATION_PEERS{30};
+    /** Number of inbound reconciliation peers. They are counted once they complete the
+     *  handshake having negotiated reconciliation. */
+    std::atomic<int> m_inbound_reconciliation_peers{0};
+    /** How many inbound peers may reconcile with us: MAX_INBOUND_RECONCILIATION_PEERS, but
+     *  no more than a third of our transaction-relaying inbound slots, which they also
+     *  take, so that they cannot use them all up. */
+    int MaxInboundReconciliationPeers() const
+    {
+        return std::min(MAX_INBOUND_RECONCILIATION_PEERS, m_connman.GetMaxInboundFullRelay() / 3);
+    }
 
     /** Number of outbound peers with m_chain_sync.m_protect. */
     int m_outbound_peers_with_protect_from_disconnect GUARDED_BY(cs_main) = 0;
@@ -1785,6 +1802,10 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         // destructed.
         PeerRef peer = RemovePeer(nodeid);
         assert(peer != nullptr);
+        if (peer->m_has_inbound_reconciliation_slot) {
+            --m_inbound_reconciliation_peers;
+            assert(m_inbound_reconciliation_peers >= 0);
+        }
     }
     CNodeState *state = State(nodeid);
     assert(state != nullptr);
@@ -1822,6 +1843,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         assert(m_num_preferred_download_peers == 0);
         assert(m_peers_downloading_from == 0);
         assert(m_outbound_peers_with_protect_from_disconnect == 0);
+        assert(m_inbound_reconciliation_peers == 0);
         WITH_LOCK(m_tx_download_mutex, m_txdownloadman.CheckIsEmpty());
     }
     } // cs_main
@@ -3983,6 +4005,8 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             // - this is not a block-relay-only connection and not a feeler
             // - this is not an addr fetch connection;
             // - we are not in -blocksonly mode.
+            // Inbound peers only take one of our reconciliation slots once they complete the
+            // handshake (see VERACK), so the offer does not depend on how many slots are left.
             const auto* tx_relay = peer.GetTxRelay();
             if (tx_relay && WITH_LOCK(tx_relay->m_bloom_filter_mutex, return tx_relay->m_relay_txs) &&
                 !pfrom.IsAddrFetchConn() && !m_opts.ignore_incoming_txs) {
@@ -4136,12 +4160,25 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                 // we should forget about the reconciliation state here if this wasn't followed
                 // by WTXIDRELAY (since WTXIDRELAY can't be announced later).
                 m_txreconciliation->ForgetPeer(pfrom.GetId());
+            } else if (pfrom.IsInboundConn()) {
+                // Inbound peers only take a reconciliation slot now that the handshake is
+                // complete, so that a peer cannot hold one by stalling it. Reconciliation is
+                // already negotiated and that cannot be undone, so if there are no slots left
+                // we disconnect the peer.
+                if (m_inbound_reconciliation_peers >= MaxInboundReconciliationPeers()) {
+                    LogDebug(BCLog::NET, "no inbound reconciliation slots left, %s", pfrom.DisconnectMsg());
+                    pfrom.fDisconnect = true;
+                } else {
+                    ++m_inbound_reconciliation_peers;
+                    peer.m_has_inbound_reconciliation_slot = true;
+                }
             }
         }
 
         // If we have too many tx-relaying inbound peers, attempt to evict an existing one.
-        // Only if this fails, disconnect this peer.
-        if (MaybeDisconnectForTxRelayCapacity(pfrom, msg_type, /*protect_peer=*/pfrom.GetId())) return;
+        // Only if this fails, disconnect this peer. Skip this if we are already disconnecting
+        // the peer because there was no reconciliation slot for it.
+        if (!pfrom.fDisconnect && MaybeDisconnectForTxRelayCapacity(pfrom, msg_type, /*protect_peer=*/pfrom.GetId())) return;
 
         {
             LOCK2(::cs_main, m_tx_download_mutex);
