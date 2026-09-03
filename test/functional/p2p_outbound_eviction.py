@@ -31,6 +31,7 @@ HEADERS_RESPONSE_TIME = 2 * 60
 class P2POutEvict(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
+        self.extra_args = [["-txreconciliation"]]
 
     def test_outbound_eviction_unprotected(self):
         # This tests the eviction logic for **unprotected** outbound peers (that is, PeerManagerImpl::ConsiderEviction)
@@ -243,6 +244,44 @@ class P2POutEvict(BitcoinTestFramework):
 
         node.disconnect_p2ps()
 
+    def test_outbound_eviction_reconciliation(self):
+        # Outbound reconciliation peers are granted protection too, but out of their own budget (2 peers),
+        # so that they cannot use up the protection outbound-full-relay peers rely on (4 peers).
+        node = self.nodes[0]
+        cur_mock_time = node.mocktime
+        tip_header = from_hex(CBlockHeader(), node.getblockheader(node.getbestblockhash(), False))
+        headers_message = msg_headers([tip_header])
+
+        self.log.info("Use up the protection of outbound-full-relay peers")
+        protected_peers = []
+        for i in range(4):
+            peer = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=i, connection_type="outbound-full-relay")
+            peer.send_and_ping(headers_message)
+            protected_peers.append(peer)
+
+        self.log.info("The first 2 reconciliation peers are protected regardless, the third one is not")
+        for i in range(2):
+            peer = node.add_outbound_p2p_connection(P2PInterface(support_txrcncl=True), p2p_idx=4+i, connection_type="outbound-reconciliation")
+            peer.send_and_ping(headers_message)
+            protected_peers.append(peer)
+        unprotected_peer = node.add_outbound_p2p_connection(P2PInterface(support_txrcncl=True), p2p_idx=6, connection_type="outbound-reconciliation")
+        unprotected_peer.send_and_ping(headers_message)
+
+        self.log.info("Mine a new block and let enough time pass for the timeouts to go off")
+        self.generateblock(node, output="raw(42)", transactions=[])
+        cur_mock_time += (CHAIN_SYNC_TIMEOUT + 1)
+        node.setmocktime(cur_mock_time)
+        unprotected_peer.sync_with_ping()
+        unprotected_peer.wait_for_getheaders(block_hash=tip_header.hash_int)
+        cur_mock_time += (HEADERS_RESPONSE_TIME + 1)
+        node.setmocktime(cur_mock_time)
+
+        self.log.info("Test that only the unprotected peer gets evicted")
+        unprotected_peer.wait_for_disconnect()
+        for peer in protected_peers:
+            peer.sync_with_ping()
+
+        node.disconnect_p2ps()
 
     def run_test(self):
         self.nodes[0].setmocktime(int(time.time()))
@@ -250,6 +289,7 @@ class P2POutEvict(BitcoinTestFramework):
         self.test_outbound_eviction_protected()
         self.test_outbound_eviction_mixed()
         self.test_outbound_eviction_blocks_relay_only()
+        self.test_outbound_eviction_reconciliation()
 
 
 if __name__ == '__main__':

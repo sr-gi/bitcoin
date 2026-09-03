@@ -102,10 +102,14 @@ static constexpr auto HEADERS_DOWNLOAD_TIMEOUT_BASE = 15min;
 static constexpr auto HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER = 1ms;
 /** How long to wait for a peer to respond to a getheaders request */
 static constexpr auto HEADERS_RESPONSE_TIME{2min};
-/** Protect at least this many outbound peers from disconnection due to slow/
+/** Protect at least this many full outbound peers from disconnection due to slow/
  * behind headers chain.
  */
 static constexpr int32_t MAX_FULL_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT = 4;
+/** Protect at least this many outbound reconciliation peers from disconnection due to
+ * slow/behind headers chain.
+ */
+static constexpr int32_t MAX_OUTBOUND_RECONCILIATION_PEERS_TO_PROTECT_FROM_DISCONNECT = 2;
 /** Timeout for (unprotected) outbound peers to sync to our chainwork */
 static constexpr auto CHAIN_SYNC_TIMEOUT{20min};
 /** How frequently to check for stale tips */
@@ -473,7 +477,9 @@ struct CNodeState {
       * marked as protected if all of these are true:
       *   - its connection type is IsBlockOnlyConn() == false
       *   - it gave us a valid connecting header
-      *   - we haven't reached MAX_FULL_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT yet
+      *   - we haven't reached the protection budget for its connection type yet
+      *     (MAX_FULL_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT for full outbound peers,
+      *     MAX_OUTBOUND_RECONCILIATION_PEERS_TO_PROTECT_FROM_DISCONNECT for reconciliation ones)
       *   - its chain tip has at least as much work as ours
       *
       * CHAIN_SYNC_TIMEOUT: if a peer's best known block has less work than our tip,
@@ -941,8 +947,18 @@ private:
         return std::min(MAX_INBOUND_RECONCILIATION_PEERS, m_connman.GetMaxInboundFullRelay() / 3);
     }
 
-    /** Number of outbound peers with m_chain_sync.m_protect. */
+    /** Number of full outbound peers with m_chain_sync.m_protect. */
     int m_full_outbound_peers_with_protect_from_disconnect GUARDED_BY(cs_main) = 0;
+
+    /** Number of outbound reconciliation peers with m_chain_sync.m_protect. */
+    int m_outbound_reconciliation_peers_with_protect_from_disconnect GUARDED_BY(cs_main) = 0;
+
+    /** The chain sync protection counter that peers of this connection type draw from. */
+    int& ProtectedPeersCounter(const CNode& node) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        return node.IsOutboundReconciliationConn() ? m_outbound_reconciliation_peers_with_protect_from_disconnect :
+                                                     m_full_outbound_peers_with_protect_from_disconnect;
+    }
 
     /** Number of preferable block download peers. */
     int m_num_preferred_download_peers GUARDED_BY(cs_main){0};
@@ -1832,8 +1848,9 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     m_num_preferred_download_peers -= state->fPreferredDownload;
     m_peers_downloading_from -= (!state->vBlocksInFlight.empty());
     assert(m_peers_downloading_from >= 0);
-    m_full_outbound_peers_with_protect_from_disconnect -= state->m_chain_sync.m_protect;
-    assert(m_full_outbound_peers_with_protect_from_disconnect >= 0);
+    int& protected_peers{ProtectedPeersCounter(node)};
+    protected_peers -= state->m_chain_sync.m_protect;
+    assert(protected_peers >= 0);
 
     m_node_states.erase(nodeid);
 
@@ -1843,6 +1860,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         assert(m_num_preferred_download_peers == 0);
         assert(m_peers_downloading_from == 0);
         assert(m_full_outbound_peers_with_protect_from_disconnect == 0);
+        assert(m_outbound_reconciliation_peers_with_protect_from_disconnect == 0);
         assert(m_inbound_reconciliation_peers == 0);
         WITH_LOCK(m_tx_download_mutex, m_txdownloadman.CheckIsEmpty());
     }
@@ -3223,16 +3241,21 @@ void PeerManagerImpl::UpdatePeerStateForReceivedHeaders(CNode& pfrom,
         }
     }
 
-    // If this is an outbound full-relay peer, check to see if we should protect
-    // it from the bad/lagging chain logic.
+    // If this is an outbound full-relay or reconciliation peer, check to see if we should
+    // protect it from the bad/lagging chain logic.
     // Note that outbound block-relay peers are excluded from this protection, and
     // thus always subject to eviction under the bad/lagging chain logic.
+    // Reconciliation peers are protected out of their own budget, so that they cannot
+    // use up the protection our full outbound peers rely on.
     // See ChainSyncTimeoutState.
-    if (!pfrom.fDisconnect && pfrom.IsFullOutboundConn() && nodestate->pindexBestKnownBlock != nullptr) {
-        if (m_full_outbound_peers_with_protect_from_disconnect < MAX_FULL_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT && nodestate->pindexBestKnownBlock->nChainWork >= m_chainman.ActiveChain().Tip()->nChainWork && !nodestate->m_chain_sync.m_protect) {
+    const bool is_reconciliation{pfrom.IsOutboundReconciliationConn()};
+    if (!pfrom.fDisconnect && (pfrom.IsFullOutboundConn() || is_reconciliation) && nodestate->pindexBestKnownBlock != nullptr) {
+        int& protected_peers{ProtectedPeersCounter(pfrom)};
+        const int32_t max_protected_peers{is_reconciliation ? MAX_OUTBOUND_RECONCILIATION_PEERS_TO_PROTECT_FROM_DISCONNECT : MAX_FULL_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT};
+        if (protected_peers < max_protected_peers && nodestate->pindexBestKnownBlock->nChainWork >= m_chainman.ActiveChain().Tip()->nChainWork && !nodestate->m_chain_sync.m_protect) {
             LogDebug(BCLog::NET, "Protecting outbound peer=%d from eviction\n", pfrom.GetId());
             nodestate->m_chain_sync.m_protect = true;
-            ++m_full_outbound_peers_with_protect_from_disconnect;
+            ++protected_peers;
         }
     }
 }
