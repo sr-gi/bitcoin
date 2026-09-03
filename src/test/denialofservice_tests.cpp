@@ -10,7 +10,9 @@
 #include <key.h>
 #include <net.h>
 #include <net_processing.h>
+#include <primitives/block.h>
 #include <primitives/transaction.h>
+#include <protocol.h>
 #include <pubkey.h>
 #include <script/sign.h>
 #include <script/signingprovider.h>
@@ -299,6 +301,166 @@ BOOST_FIXTURE_TEST_CASE(block_relay_only_eviction, OutboundTest)
 
     for (const CNode* node : vNodes) {
         peerLogic->FinalizeNode(*node);
+    }
+    connman->ClearTestNodes();
+}
+
+// Reconciliation peers do not count towards network coverage: our only full-relay connection to a
+// network is protected from eviction even if we also have a reconciliation peer in that network.
+BOOST_FIXTURE_TEST_CASE(reconciliation_peers_do_not_cover_networks, OutboundTest)
+{
+    NodeId id{0};
+    FakeNodeClock clock{};
+    auto connman = std::make_unique<ConnmanTestMsg>(0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params());
+    auto peerLogic = PeerManager::make(*connman, *m_node.addrman, nullptr, *m_node.chainman, *m_node.mempool, *m_node.warnings, {});
+
+    constexpr auto MINIMUM_CONNECT_TIME{30s};
+    CConnman::Options options;
+    options.m_max_automatic_connections = DEFAULT_MAX_PEER_CONNECTIONS;
+    options.m_max_outbound_full_reconciliation = MAX_OUTBOUND_FULL_RECONCILIATION_CONNECTIONS;
+    connman->Init(options);
+
+    std::vector<CNode*> vNodes;
+    for (int i = 0; i < MAX_OUTBOUND_FULL_RELAY_CONNECTIONS; ++i) {
+        AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::OUTBOUND_FULL_RELAY);
+    }
+    CNode* youngest_ipv4{vNodes.back()};
+    AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::OUTBOUND_FULL_RECONCILIATION, /*onion_peer=*/true);
+    // One full-relay peer over the limit. Being the youngest, it is the one to evict.
+    AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::OUTBOUND_FULL_RELAY, /*onion_peer=*/true);
+    CNode* onion_full_relay{vNodes.back()};
+
+    clock += MINIMUM_CONNECT_TIME + 1s;
+    peerLogic->CheckForStaleTipAndEvictPeers();
+
+    // It is our only full-relay connection to its network, so the next youngest goes instead
+    BOOST_CHECK(onion_full_relay->fDisconnect == false);
+    BOOST_CHECK(youngest_ipv4->fDisconnect == true);
+
+    for (const CNode* node : vNodes) {
+        peerLogic->FinalizeNode(*node);
+    }
+    connman->ClearTestNodes();
+}
+
+// Connects peers through a full handshake, negotiating reconciliation with the outbound
+// reconciliation ones.
+struct ReconciliationProtectionTest : TestChain100Setup {
+    CNode& ConnectOutbound(NodeId& id, std::vector<CNode*>& nodes, ConnmanTestMsg& connman, ConnectionType conn_type)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex)
+    {
+        CAddress addr;
+        while (!addr.IsRoutable()) {
+            addr = CAddress(ip(m_rng.randbits(32)), NODE_NONE);
+        }
+        nodes.emplace_back(new CNode{id++,
+                                     /*sock=*/nullptr,
+                                     addr,
+                                     /*nKeyedNetGroupIn=*/0,
+                                     /*nLocalHostNonceIn=*/0,
+                                     CAddress(),
+                                     /*addrNameIn=*/"",
+                                     conn_type,
+                                     /*inbound_onion=*/false,
+                                     /*network_key=*/0});
+        CNode& node{*nodes.back()};
+        connman.AddTestNode(node);
+
+        const bool recon{conn_type == ConnectionType::OUTBOUND_FULL_RECONCILIATION};
+        connman.Handshake(node, /*successfully_connected=*/!recon, ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                          ServiceFlags(NODE_NETWORK | NODE_WITNESS), PROTOCOL_VERSION, /*relay_txs=*/true);
+        if (recon) {
+            // The peer has to send its SENDTXRCNCL before VERACK
+            (void)connman.ReceiveMsgFrom(node, NetMsg::Make(NetMsgType::WTXIDRELAY));
+            (void)connman.ReceiveMsgFrom(node, NetMsg::Make(NetMsgType::SENDTXRCNCL, /*version=*/uint32_t{1}, /*salt=*/uint64_t{1}));
+            (void)connman.ReceiveMsgFrom(node, NetMsg::Make(NetMsgType::VERACK));
+            node.fPauseSend = false;
+            for (int i{0}; i < 3; ++i) connman.ProcessMessagesOnce(node);
+        }
+        connman.FlushSendBuffer(node);
+        BOOST_REQUIRE(node.fSuccessfullyConnected);
+        BOOST_REQUIRE(!node.fDisconnect);
+        return node;
+    }
+
+    // Announce our tip, which makes the peer eligible for protection
+    void AnnounceTip(CNode& node, ConnmanTestMsg& connman) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex)
+    {
+        const std::vector<CBlock> headers{CBlock{WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain().Tip()->GetBlockHeader())}};
+        (void)connman.ReceiveMsgFrom(node, NetMsg::Make(NetMsgType::HEADERS, TX_WITH_WITNESS(headers)));
+        node.fPauseSend = false;
+        connman.ProcessMessagesOnce(node);
+        connman.FlushSendBuffer(node);
+        BOOST_REQUIRE(!node.fDisconnect);
+    }
+
+    // Advance our tip without the peers catching up for long enough to get those that are not
+    // protected disconnected (CHAIN_SYNC_TIMEOUT, plus HEADERS_RESPONSE_TIME after being asked)
+    void LeavePeersBehind(const std::vector<CNode*>& peers, PeerManager& peerman, ConnmanTestMsg& connman)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex)
+    {
+        mineBlocks(1);
+        for (const auto elapsed : {0min, 21min, 3min}) {
+            m_clock += elapsed;
+            for (CNode* peer : peers) {
+                peerman.SendMessages(*peer);
+                connman.FlushSendBuffer(*peer);
+            }
+        }
+    }
+};
+
+// Reconciliation peers are protected from the bad/lagging chain logic out of their own budget
+// (MAX_RECONCILIATION_PEERS_TO_PROTECT_FROM_DISCONNECT), separate from the one of full-relay peers.
+BOOST_FIXTURE_TEST_CASE(reconciliation_peer_protection, ReconciliationProtectionTest)
+{
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    NodeId id{0};
+    auto connman = std::make_unique<ConnmanTestMsg>(0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params());
+    auto peerLogic = PeerManager::make(*connman, *m_node.addrman, nullptr, *m_node.chainman, *m_node.mempool, *m_node.warnings,
+                                       PeerManager::Options{.reconcile_txs = true});
+
+    CConnman::Options options;
+    options.m_max_automatic_connections = DEFAULT_MAX_PEER_CONNECTIONS;
+    options.m_max_outbound_full_reconciliation = MAX_OUTBOUND_FULL_RECONCILIATION_CONNECTIONS;
+    options.m_msgproc = peerLogic.get();
+    connman->Init(options);
+    // Disable inactivity checks, which would interfere with the timeouts below
+    connman->SetPeerConnectTimeout(99999s);
+    std::vector<CNode*> nodes;
+
+    // Full-relay peers use up their whole budget (MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT)
+    for (int i{0}; i < 4; ++i) {
+        AnnounceTip(ConnectOutbound(id, nodes, *connman, ConnectionType::OUTBOUND_FULL_RELAY), *connman);
+    }
+
+    // Reconciliation peers are protected regardless, but only the first two
+    std::vector<CNode*> recon;
+    for (int i{0}; i < 3; ++i) {
+        recon.push_back(&ConnectOutbound(id, nodes, *connman, ConnectionType::OUTBOUND_FULL_RECONCILIATION));
+        AnnounceTip(*recon.back(), *connman);
+    }
+    LeavePeersBehind(recon, *peerLogic, *connman);
+    BOOST_CHECK(!recon[0]->fDisconnect);
+    BOOST_CHECK(!recon[1]->fDisconnect);
+    BOOST_CHECK(recon[2]->fDisconnect);
+
+    // A protected peer going away frees its protection for the next one
+    for (CNode* gone : {recon[0], recon[2]}) {
+        gone->fDisconnect = true;
+        peerLogic->FinalizeNode(*gone);
+    }
+    for (int i{0}; i < 2; ++i) {
+        recon.push_back(&ConnectOutbound(id, nodes, *connman, ConnectionType::OUTBOUND_FULL_RECONCILIATION));
+        AnnounceTip(*recon.back(), *connman);
+    }
+    LeavePeersBehind({recon[1], recon[3], recon[4]}, *peerLogic, *connman);
+    BOOST_CHECK(!recon[1]->fDisconnect);
+    BOOST_CHECK(!recon[3]->fDisconnect);
+    BOOST_CHECK(recon[4]->fDisconnect);
+
+    for (const CNode* node : nodes) {
+        if (node != recon[0] && node != recon[2]) peerLogic->FinalizeNode(*node);
     }
     connman->ClearTestNodes();
 }

@@ -800,8 +800,10 @@ public:
         AssertUnreachable();
     }
 
+    /** Whether this is a full outbound connection: either a fanout or a reconciliation one. */
     bool IsFullOutboundConn() const {
-        return m_conn_type == ConnectionType::OUTBOUND_FULL_RELAY;
+        return m_conn_type == ConnectionType::OUTBOUND_FULL_RELAY ||
+            m_conn_type == ConnectionType::OUTBOUND_FULL_RECONCILIATION;
     }
 
     bool IsOutboundReconciliationConn() const
@@ -813,6 +815,9 @@ public:
         return m_conn_type == ConnectionType::MANUAL;
     }
 
+    /** Whether this connection counts towards our connectivity to its network. Reconciliation
+     *  connections are full outbound connections, but they don't: we want an OUTBOUND_FULL_RELAY
+     *  or MANUAL connection to each reachable network no matter which peers support reconciliation. */
     bool IsManualOrFullOutboundConn() const
     {
         switch (m_conn_type) {
@@ -1356,12 +1361,13 @@ public:
 
     void StartExtraBlockRelayPeers();
 
-    // Count the number of full-relay peer we have.
+    // Count the number of full outbound peers we have, both OUTBOUND_FULL_RELAY and
+    // OUTBOUND_FULL_RECONCILIATION.
     int GetFullOutboundConnCount() const EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
-    // Return the number of outbound peers we have in excess of our target (eg,
-    // if we previously called SetTryNewOutboundPeer(true), and have since set
-    // to false, we may have extra peers that we wish to disconnect). This may
-    // return a value less than (num_outbound_connections - num_outbound_slots)
+    // Return the number of outbound-full-relay peers we have in excess of our
+    // target (eg, if we previously called SetTryNewOutboundPeer(true), and have
+    // since set to false, we may have extra peers that we wish to disconnect).
+    // This may return a value less than (num_outbound_connections - num_outbound_slots)
     // in cases where some outbound connections are not yet fully connected, or
     // not yet fully disconnected.
     int GetExtraFullOutboundCount() const EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
