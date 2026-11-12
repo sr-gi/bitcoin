@@ -11,6 +11,7 @@
 #include <util/check.h>
 #include <util/expected.h>
 #include <util/log.h>
+#include <util/time.h>
 
 #include <algorithm>
 #include <deque>
@@ -40,6 +41,16 @@ TxReconciliationState* TxReconciliationTrackerImpl::GetRegisteredPeerState(NodeI
     if (salt_or_state == m_states.end()) return nullptr;
 
     return std::get_if<TxReconciliationState>(&salt_or_state->second);
+}
+
+void TxReconciliationTrackerImpl::ScheduleNextReconRequest(std::chrono::microseconds now)
+{
+    // We have one timer for the entire queue. This is safe because we initiate reconciliations
+    // with outbound connections, which are unlikely to game this timer in a serious way.
+    // FIXME: This is not great. If two nodes get added back to back, the second peer would have to
+    // wait for 3*RECON_REQUEST_INTERVAL/2 instead of RECON_REQUEST_INTERVAL/2 seconds to reconcile.
+    Assume(!m_queue.empty());
+    m_next_recon_request = now + (RECON_REQUEST_INTERVAL / m_queue.size());
 }
 
 uint64_t TxReconciliationTrackerImpl::PreRegisterPeer(NodeId peer_id, uint64_t local_salt)
@@ -94,6 +105,11 @@ bool TxReconciliationTrackerImpl::EnqueuePeer(NodeId peer_id)
     if (std::find(m_queue.begin(), m_queue.end(), peer_id) != m_queue.end()) return false;
 
     m_queue.push_back(peer_id);
+    // If this is the first outbound peer queued for reconciliation, don't bother instantly requesting reconciliation.
+    // Set the next request one RECON_REQUEST_INTERVAL in the future so we have time to gather some transactions
+    if (m_queue.size() == 1) {
+        ScheduleNextReconRequest(GetTime<std::chrono::microseconds>());
+    }
     return true;
 }
 
