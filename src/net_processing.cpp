@@ -6177,6 +6177,14 @@ bool PeerManagerImpl::SendMessages(CNode& node)
 
     ProcessInvBacklog(now);
 
+    // We must look into the reconciliation queue first. Since the queue applies to all peers,
+    // this peer might block other reconciliation if we don't make this call regularly and
+    // unconditionally.
+    bool reconcile = false;
+    if (m_txreconciliation && !m_chainman.IsInitialBlockDownload()) {
+        reconcile = m_txreconciliation->IsPeerNextToReconcileWith(node.GetId(), current_time);
+    }
+
     {
         LOCK(cs_main);
 
@@ -6524,6 +6532,15 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         }
         if (!vInv.empty())
             MakeAndPushMessage(node, NetMsgType::INV, vInv);
+
+        //
+        // Message: reconciliation request
+        //
+        if (reconcile) {
+            if (const auto params{m_txreconciliation->InitiateReconciliationRequest(node.GetId())}) {
+                MakeAndPushMessage(node, NetMsgType::REQTXRCNCL, params->m_set_size, params->m_q);
+            }
+        }
 
         // Detect whether we're stalling
         auto stalling_timeout = m_block_stalling_timeout.load();
