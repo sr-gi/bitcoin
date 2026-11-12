@@ -27,6 +27,13 @@
 #include <variant>
 
 namespace node {
+/**
+ * A floating point coefficient q for estimating reconciliation set difference, and
+ * the value used to convert it to integer for transmission purposes, as specified in BIP-330.
+ */
+inline constexpr double Q = 0.25;
+inline constexpr uint16_t Q_PRECISION{(2 << 14) - 1};
+
 /** Static salt component used to compute short txids for sketch construction, see BIP-330. */
 inline const std::string RECON_STATIC_SALT = "Tx Relay Salting";
 inline const HashWriter RECON_SALT_HASHER = TaggedHash(RECON_STATIC_SALT);
@@ -47,6 +54,13 @@ inline constexpr size_t MAX_RECONSET_SIZE = 2000;
  * reconciling less often would delay the transactions that only arrive this way.
  */
 inline constexpr std::chrono::microseconds RECON_REQUEST_INTERVAL{30s};
+
+/** Represents phase of the current reconciliation round with a peer. */
+enum class ReconciliationPhase
+{
+    NONE,
+    REQUESTED,
+};
 
 /**
  * Salt (specified by BIP-330) constructed from contributions from both peers. It is used
@@ -69,6 +83,9 @@ public:
      * based on the direction of the p2p connection.
      */
     bool m_we_initiate;
+
+    /** Keep track of the reconciliation phase with the peer. */
+    ReconciliationPhase m_phase{ReconciliationPhase::NONE};
 
     /**
      * Transactions to announce to the peer through reconciliation instead of right away. The set
@@ -136,11 +153,15 @@ public:
     /** For calls within this class use GetRegisteredPeerState instead. */
     bool IsPeerRegistered(NodeId peer_id) const EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
+    bool IsPeerNextToReconcileWith(NodeId peer_id, std::chrono::microseconds now) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
     void ForgetPeer(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     util::Expected<void, AddToSetError> AddToSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+    util::Expected<ReconciliationRequestParams, ReconciliationError> InitiateReconciliationRequest(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
 private:
     TxReconciliationState* GetRegisteredPeerState(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(m_txreconciliation_mutex);

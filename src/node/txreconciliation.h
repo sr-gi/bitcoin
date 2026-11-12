@@ -10,6 +10,7 @@
 #include <util/expected.h>
 #include <util/not_null.h>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -34,6 +35,14 @@ enum class ReconciliationError
 struct AddToSetError {
     ReconciliationError m_reason;
     std::optional<Wtxid> m_collision{};
+};
+
+/** The parameters of a reconciliation request (REQTXRCNCL). */
+struct ReconciliationRequestParams {
+    /** Size of our reconciliation set for the peer. */
+    uint16_t m_set_size;
+    /** Our q coefficient, formatted as an integer for transmission. */
+    uint16_t m_q;
 };
 
 /**
@@ -99,6 +108,14 @@ public:
     bool EnqueuePeer(NodeId peer_id);
 
     /**
+     * Returns whether it's time to initiate reconciliation (Step 2) with a given peer, based on the
+     * time passed since the last reconciliation and the reconciliation queue. The peer's turn is
+     * taken even if its previous round is still pending: the shared timer is then not rescheduled, so
+     * the next peer doesn't have to wait, and InitiateReconciliationRequest won't start a new round.
+     */
+    bool IsPeerNextToReconcileWith(NodeId peer_id, std::chrono::microseconds now);
+
+    /**
      * Attempts to forget txreconciliation-related state of the peer (if we previously stored any).
      * After this, we won't be able to reconcile transactions with the peer.
      */
@@ -116,6 +133,15 @@ public:
      * the peer just announced the transaction to us. Returns whether the wtxid was removed.
      */
     bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid);
+
+    /**
+     * Step 2. Unless the peer hasn't finished a previous reconciliation round, this function will
+     * return the details of our local state, which should be communicated to the peer so that they
+     * better know what we need:
+     * - size of our reconciliation set for the peer
+     * - our q-coefficient with the peer, formatted to be transmitted as integer value
+     */
+    util::Expected<ReconciliationRequestParams, ReconciliationError> InitiateReconciliationRequest(NodeId peer_id);
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_H

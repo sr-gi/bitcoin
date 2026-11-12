@@ -199,6 +199,119 @@ BOOST_AUTO_TEST_CASE(IsPeerRegisteredTest)
     BOOST_REQUIRE(!tracker.IsPeerRegistered(peer_id0));
 }
 
+BOOST_AUTO_TEST_CASE(IsPeerNextToReconcileWithTest)
+{
+    // Freeze the time, which EnqueuePeer reads to schedule the first request
+    FakeNodeClock clock{};
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    auto now{GetTime<std::chrono::microseconds>()};
+
+    // A peer that is not registered cannot be queued, and one that is not queued is never next
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id0, now));
+    tracker.PreRegisterPeer(peer_id0);
+    BOOST_REQUIRE(!tracker.EnqueuePeer(peer_id0));
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id0, now));
+    BOOST_REQUIRE(tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/false, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id0, now + 2 * RECON_REQUEST_INTERVAL));
+
+    // A peer can only be queued once
+    BOOST_REQUIRE(tracker.EnqueuePeer(peer_id0));
+    BOOST_REQUIRE(!tracker.EnqueuePeer(peer_id0));
+
+    // The first peer queued waits a whole RECON_REQUEST_INTERVAL, to let transactions pile up
+    now += RECON_REQUEST_INTERVAL - 1s;
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id0, now));
+    now += 1s;
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(peer_id0, now));
+    // Being the only peer queued, it is next again after another interval
+    now += RECON_REQUEST_INTERVAL;
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(peer_id0, now));
+    tracker.ForgetPeer(peer_id0);
+
+    // Inbound peers are never queued, since we don't initiate reconciliations with them
+    NodeId peer_id_inbound = 3;
+    AddRegisteredPeer(tracker, peer_id_inbound, /*is_peer_inbound=*/true);
+    BOOST_REQUIRE(!tracker.EnqueuePeer(peer_id_inbound));
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id_inbound, now + RECON_REQUEST_INTERVAL));
+
+    // With two peers queued, only the one at the front of the queue is next
+    NodeId peer_id1 = 1, peer_id2 = 2;
+    for (auto peer_id : {peer_id1, peer_id2}) {
+        AddRegisteredPeer(tracker, peer_id, /*is_peer_inbound=*/false);
+        BOOST_REQUIRE(tracker.EnqueuePeer(peer_id));
+    }
+    now += RECON_REQUEST_INTERVAL;
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id2, now));
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(peer_id1, now));
+
+    // They take turns every RECON_REQUEST_INTERVAL / 2
+    now += RECON_REQUEST_INTERVAL / 2;
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id1, now));
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(peer_id2, now));
+    now += RECON_REQUEST_INTERVAL / 2;
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id2, now));
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(peer_id1, now));
+
+    // A peer with a reconciliation pending still gets its turn (the request is refused later, by
+    // InitiateReconciliationRequest), but without delaying the next peer: peer1 is next right away
+    BOOST_REQUIRE(tracker.InitiateReconciliationRequest(peer_id2).has_value());
+    now += RECON_REQUEST_INTERVAL / 2;
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(peer_id2, now));
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(peer_id1, now));
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id2, now));
+
+    // A forgotten peer is never next. The one left is next every RECON_REQUEST_INTERVAL again
+    tracker.ForgetPeer(peer_id2);
+    now += RECON_REQUEST_INTERVAL / 2;
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(peer_id1, now));
+    now += RECON_REQUEST_INTERVAL - 1s;
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id1, now));
+    now += 1s;
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(peer_id1, now));
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(peer_id2, now + RECON_REQUEST_INTERVAL));
+}
+
+// An outbound peer registers when it sends SENDTXRCNCL, before completing the handshake. If that
+// queued it, a peer withholding VERACK would sit at the front of the queue, where it is never
+// scheduled, stalling reconciliation with every other peer.
+BOOST_AUTO_TEST_CASE(PreHandshakePeerDoesNotBlockQueueTest)
+{
+    FakeNodeClock clock{};
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId stalling_peer = 0, honest_peer = 1;
+    auto now{GetTime<std::chrono::microseconds>()};
+
+    AddRegisteredPeer(tracker, stalling_peer, /*is_peer_inbound=*/false);
+    AddRegisteredPeer(tracker, honest_peer, /*is_peer_inbound=*/false);
+    BOOST_REQUIRE(tracker.EnqueuePeer(honest_peer));
+
+    // The honest peer is the only one queued, so it gets every turn
+    for (int i = 0; i < 2; ++i) {
+        now += RECON_REQUEST_INTERVAL;
+        BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(stalling_peer, now));
+        BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(honest_peer, now));
+    }
+
+    // Once it completes the handshake, the stalling peer joins the queue behind the honest one
+    BOOST_REQUIRE(tracker.EnqueuePeer(stalling_peer));
+    now += RECON_REQUEST_INTERVAL;
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(stalling_peer, now));
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(honest_peer, now));
+    now += RECON_REQUEST_INTERVAL / 2;
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(stalling_peer, now));
+
+    // Forgetting a registered peer that was never queued leaves the queue untouched
+    NodeId dropped_peer = 2;
+    AddRegisteredPeer(tracker, dropped_peer, /*is_peer_inbound=*/false);
+    tracker.ForgetPeer(dropped_peer);
+    now += RECON_REQUEST_INTERVAL / 2;
+    BOOST_REQUIRE(!tracker.IsPeerNextToReconcileWith(stalling_peer, now));
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(honest_peer, now));
+    now += RECON_REQUEST_INTERVAL / 2;
+    BOOST_REQUIRE(tracker.IsPeerNextToReconcileWith(stalling_peer, now));
+}
+
 BOOST_AUTO_TEST_CASE(ForgetPeerTest)
 {
     TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
@@ -357,6 +470,34 @@ BOOST_FIXTURE_TEST_CASE(AnnounceTxsDuringIBD, TxReconciliationRelaySetup)
     }};
     AnnounceNewTxs(recon, 1, clock);
     BOOST_CHECK_EQUAL(invs_sent, 1);
+}
+
+BOOST_AUTO_TEST_CASE(InitiateReconciliationRequestTest)
+{
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    FastRandomContext frc{/*fDeterministic=*/true};
+
+    // We cannot initiate a reconciliation with a peer that is not registered, or just pre-registered
+    BOOST_REQUIRE_EQUAL(tracker.InitiateReconciliationRequest(peer_id0).error(), ReconciliationError::NOT_FOUND);
+    tracker.PreRegisterPeer(peer_id0);
+    BOOST_REQUIRE_EQUAL(tracker.InitiateReconciliationRequest(peer_id0).error(), ReconciliationError::NOT_FOUND);
+
+    // The request carries the size of our set for the peer and q. BIP-330 requires q to be rounded
+    // up when formatted: 0.25 * 32767 = 8191.75
+    BOOST_REQUIRE(tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/false, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+    AddTxsToReconSet(tracker, peer_id0, 10, frc);
+    const auto params{tracker.InitiateReconciliationRequest(peer_id0).value()};
+    BOOST_REQUIRE_EQUAL(params.m_set_size, 10);
+    BOOST_REQUIRE_EQUAL(params.m_q, 8192);
+
+    // A new reconciliation cannot be initiated until the ongoing one is completed
+    BOOST_REQUIRE_EQUAL(tracker.InitiateReconciliationRequest(peer_id0).error(), ReconciliationError::WRONG_PHASE);
+
+    // We don't initiate reconciliations with inbound peers
+    NodeId peer_id1 = 1;
+    AddRegisteredPeer(tracker, peer_id1, /*is_peer_inbound=*/true);
+    BOOST_REQUIRE_EQUAL(tracker.InitiateReconciliationRequest(peer_id1).error(), ReconciliationError::WRONG_ROLE);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
