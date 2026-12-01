@@ -165,9 +165,9 @@ public:
 
     /**
      * A peer could announce a transaction to us during reconciliation and after we snapshotted
-     * the sketched set. We don't remove it from the snapshot, so the snapshot keeps matching
-     * the sketch we sent. Instead, we just remember those transactions, and filter them out when
-     * we announce data from the snapshot.
+     * the sketched set, or the transaction could leave our mempool meanwhile. We don't remove it
+     * from the snapshot, so the snapshot keeps matching the sketch we sent. Instead, we just
+     * remember those transactions, and filter them out when we announce data from the snapshot.
      */
     std::set<Wtxid> m_announced_while_reconciling;
 
@@ -307,6 +307,8 @@ public:
     util::Expected<void, AddToSetError> AddToSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+    void RemoveFromSets(const std::vector<Wtxid>& wtxids) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     util::Expected<ReconciliationRequestParams, ReconciliationError> InitiateReconciliationRequest(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 

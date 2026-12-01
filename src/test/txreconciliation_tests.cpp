@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <span>
 
 using namespace node;
 
@@ -390,6 +391,47 @@ BOOST_AUTO_TEST_CASE(TryRemovingFromSetTest)
     // Removing fails once the peer is forgotten
     tracker.ForgetPeer(peer_id0);
     BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
+}
+
+BOOST_AUTO_TEST_CASE(RemoveFromSetsTest)
+{
+    TxReconciliationTrackerImpl tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0, peer_id1 = 1, peer_id2 = 2;
+    FastRandomContext frc{/*fDeterministic=*/true};
+    const Wtxid wtxid{Wtxid::FromUint256(frc.rand256())};
+
+    // The transaction is removed from the set of every peer, along with its short id (otherwise a
+    // later transaction with the same short id would be flagged as a collision)
+    for (auto peer_id : {peer_id0, peer_id1}) {
+        AddRegisteredPeer(tracker, peer_id, /*is_peer_inbound=*/true, /*local_salt=*/frc.rand64(), REMOTE_SALT);
+        BOOST_REQUIRE(tracker.AddToSet(peer_id, wtxid).has_value());
+    }
+    tracker.RemoveFromSets({wtxid});
+    {
+        LOCK(tracker.m_txreconciliation_mutex);
+        for (auto peer_id : {peer_id0, peer_id1}) {
+            const auto& state{std::get<TxReconciliationState>(tracker.m_states.at(peer_id))};
+            BOOST_CHECK(state.m_local_set.empty());
+            BOOST_CHECK(state.m_short_id_mapping.empty());
+        }
+    }
+
+    // A transaction we already sent a sketch of is kept in the snapshot, so that it keeps matching
+    // the sketch, but it is not announced when the round is finalized
+    AddRegisteredPeer(tracker, peer_id2, /*is_peer_inbound=*/true, /*local_salt=*/frc.rand64(), REMOTE_SALT);
+    const auto sketched_txs{AddTxsToReconSet(tracker, peer_id2, 5, frc)};
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id2, /*peer_recon_set_size=*/5, Q_FORMATTED).has_value());
+    std::vector<uint8_t> skdata;
+    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id2, skdata));
+    BOOST_REQUIRE(!skdata.empty());
+
+    tracker.RemoveFromSets({sketched_txs[0]});
+    const auto announced{tracker.HandleReconcilDiff(peer_id2, /*recon_result=*/false, /*remote_missing_short_ids=*/{}).value()};
+    BOOST_CHECK(std::ranges::is_permutation(announced, std::span{sketched_txs}.subspan(1)));
+
+    // Finalizing the round clears the flag, so that it does not affect later rounds
+    LOCK(tracker.m_txreconciliation_mutex);
+    BOOST_CHECK(std::get<TxReconciliationState>(tracker.m_states.at(peer_id2)).m_announced_while_reconciling.empty());
 }
 
 // Once a peer's reconciliation set is full, further transactions have to be fanned out instead.

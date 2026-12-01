@@ -194,6 +194,43 @@ class ReconciliationResponderTest(ReconciliationTest):
 
         self.test_node.disconnect_p2ps()
 
+    def test_reconciliation_responder_mempool_removal(self):
+        self.log.info('Testing that transactions leaving the mempool leave the reconciliation set')
+        def mine(utxos):
+            self.generate(self.wallet, 1)
+
+        def replace(utxos):
+            for utxo in utxos:
+                self.test_node.sendrawtransaction(self.wallet.create_self_transfer(utxo_to_spend=utxo, fee_rate=Decimal("0.01"))["hex"])
+
+        for remove in (mine, replace):
+            # Two peers get the same transactions. peer0 shows they entered the reconciliation sets.
+            # peer1 doesn't reconcile until they are removed, so only that can have emptied its set.
+            peer0 = self.test_node.add_p2p_connection(TxReconTestP2PConn())
+            peer1 = self.test_node.add_p2p_connection(TxReconTestP2PConn())
+
+            utxos = [self.wallet.get_utxo() for _ in range(5)]
+            txs = [self.wallet.create_self_transfer(utxo_to_spend=utxo) for utxo in utxos]
+            for tx in txs:
+                self.test_node.sendrawtransaction(tx["hex"])
+            self.bump_mocktime_past_trickle(INBOUND_INVENTORY_BROADCAST_INTERVAL)
+            peer0.sync_with_ping()
+            peer1.sync_with_ping()
+            peer0.send_reqtxrcncl(len(txs))
+            self.check_sketch(peer0, [tx["tx"].wtxid_int for tx in txs], len(txs))
+
+            remove(utxos)
+            # The sets are updated from a validation interface callback
+            self.test_node.syncwithvalidationinterfacequeue()
+
+            # We claim a non-empty set, so an empty sketch can only mean the node's set is empty
+            peer1.send_reqtxrcncl(len(txs))
+            assert_equal(self.wait_for_sketch(peer1), [])
+
+            self.test_node.disconnect_p2ps()
+            # Confirm what is left in the mempool, so it does not show up in later tests
+            self.generate(self.wallet, 1)
+
     def test_reconciliation_responder_short_id_collision(self):
         self.log.info('Testing that transactions with colliding short ids are announced instead of reconciled')
         peer = self.test_node.add_p2p_connection(TxReconTestP2PConn())
@@ -278,6 +315,7 @@ class ReconciliationResponderTest(ReconciliationTest):
         self.test_reconciliation_responder_flow_interleaved_txs()
         self.test_reconciliation_responder_protocol_violations()
         self.test_reconciliation_responder_flow(3, 3, 20)
+        self.test_reconciliation_responder_mempool_removal()
         self.test_reconciliation_responder_short_id_collision()
         self.test_reconciliation_responder_feefilter()
 
