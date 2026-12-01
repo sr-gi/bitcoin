@@ -140,6 +140,13 @@ public:
     bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid);
 
     /**
+     * Remove transactions from every peer's reconciliation set, for example once they have left our
+     * mempool and can no longer be served. Transactions we already sent a sketch of stay part of
+     * that round: whether they can be announced is checked when it is finalized.
+     */
+    void RemoveFromSets(const std::vector<Wtxid>& wtxids);
+
+    /**
      * Step 2. Unless the peer hasn't finished a previous reconciliation round, this function will
      * return the details of our local state, which should be communicated to the peer so that they
      * better know what we need:

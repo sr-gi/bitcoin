@@ -264,6 +264,8 @@ public:
 
     bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
+    void RemoveFromSets(const std::vector<Wtxid>& wtxids) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
     util::Expected<ReconciliationRequestParams, ReconciliationError> InitiateReconciliationRequest(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     util::Expected<void, ReconciliationError> HandleReconciliationRequest(NodeId peer_id, uint16_t peer_recon_set_size, uint16_t peer_q) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);

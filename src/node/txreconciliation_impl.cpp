@@ -320,6 +320,27 @@ bool TxReconciliationTrackerImpl::TryRemovingFromSet(NodeId peer_id, const Wtxid
     return removed;
 }
 
+void TxReconciliationTrackerImpl::RemoveFromSets(const std::vector<Wtxid>& wtxids)
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+
+    size_t removed{0};
+    for (auto& [_, salt_or_state] : m_states) {
+        auto* peer_state = std::get_if<TxReconciliationState>(&salt_or_state);
+        if (!peer_state) continue;
+
+        for (const auto& wtxid : wtxids) {
+            if (peer_state->RemoveFromLocalSet(wtxid)) ++removed;
+        }
+    }
+
+    if (removed > 0) {
+        LogDebug(BCLog::TXRECONCILIATION, "Removed %i entries from reconciliation sets for %i transactions no longer available.",
+            removed, wtxids.size());
+    }
+}
+
 util::Expected<ReconciliationRequestParams, ReconciliationError> TxReconciliationTrackerImpl::InitiateReconciliationRequest(NodeId peer_id)
 {
     AssertLockNotHeld(m_txreconciliation_mutex);
@@ -563,6 +584,11 @@ void TxReconciliationTracker::ForgetPeer(NodeId peer_id)
 util::Expected<void, AddToSetError> TxReconciliationTracker::AddToSet(NodeId peer_id, const Wtxid& wtxid)
 {
     return m_impl->AddToSet(peer_id, wtxid);
+}
+
+void TxReconciliationTracker::RemoveFromSets(const std::vector<Wtxid>& wtxids)
+{
+    m_impl->RemoveFromSets(wtxids);
 }
 
 bool TxReconciliationTracker::TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid)

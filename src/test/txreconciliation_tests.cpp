@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <span>
 
 using namespace node;
 
@@ -463,6 +464,37 @@ BOOST_AUTO_TEST_CASE(TryRemovingFromSetTest)
     BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
 }
 
+BOOST_AUTO_TEST_CASE(RemoveFromSetsTest)
+{
+    TxReconciliationTrackerImpl tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0, peer_id1 = 1, peer_id2 = 2;
+    FastRandomContext frc{/*fDeterministic=*/true};
+    const Wtxid wtxid{Wtxid::FromUint256(frc.rand256())};
+
+    // The transaction is removed from the set of every peer
+    for (auto peer_id : {peer_id0, peer_id1}) {
+        AddRegisteredPeer(tracker, peer_id, /*is_peer_inbound=*/true, /*local_salt=*/frc.rand64(), REMOTE_SALT);
+        BOOST_REQUIRE(tracker.AddToSet(peer_id, wtxid).has_value());
+    }
+    tracker.RemoveFromSets({wtxid});
+    {
+        LOCK(tracker.m_txreconciliation_mutex);
+        for (auto peer_id : {peer_id0, peer_id1}) {
+            BOOST_CHECK(std::get<TxReconciliationState>(tracker.m_states.at(peer_id)).m_local_set.empty());
+        }
+    }
+
+    // A transaction we already sent a sketch of stays part of that round
+    AddRegisteredPeer(tracker, peer_id2, /*is_peer_inbound=*/true, /*local_salt=*/frc.rand64(), REMOTE_SALT);
+    const auto sketched_txs{AddTxsToReconSet(tracker, peer_id2, 5, frc)};
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id2, /*peer_recon_set_size=*/5, Q_FORMATTED).has_value());
+    BOOST_REQUIRE(!tracker.RespondToReconciliationRequest(peer_id2).value().empty());
+
+    tracker.RemoveFromSets({sketched_txs[0]});
+    const auto announced{tracker.HandleReconcilDiff(peer_id2, /*recon_result=*/false, /*remote_missing_short_ids=*/{}).value()};
+    BOOST_CHECK(std::ranges::is_permutation(announced, sketched_txs));
+}
+
 // Once a peer's reconciliation set is full, further transactions have to be fanned out instead.
 BOOST_FIXTURE_TEST_CASE(AnnounceTxsFullReconciliationSet, TxReconciliationRelaySetup)
 {
@@ -509,6 +541,43 @@ BOOST_FIXTURE_TEST_CASE(AnnounceTxsDuringIBD, TxReconciliationRelaySetup)
     }};
     AnnounceNewTxs(recon, 1, clock);
     BOOST_CHECK_EQUAL(invs_sent, 1);
+}
+
+// The notification that a transaction left the mempool is processed after the fact. If the
+// transaction is back in the mempool by then, it stays in the reconciliation sets.
+BOOST_FIXTURE_TEST_CASE(StaleMempoolRemovalNotification, TxReconciliationRelaySetup)
+{
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    FakeNodeClock clock{};
+    CNode& recon{AddReconciliationPeer(0)};
+    // The test setup does not deliver validation notifications to the peer manager on its own
+    m_node.validation_signals->RegisterValidationInterface(m_node.peerman.get());
+
+    // A transaction in the mempool and in the peer's reconciliation set
+    const auto tx{AnnounceNewTxs(recon, 1, clock).front()};
+
+    bool removed_from_sets{false};
+    DebugLogHelper removal{"entries from reconciliation sets", [&](const std::string* s) {
+        if (s) removed_from_sets = true;
+        return false;
+    }};
+
+    // A removal notification for a transaction that is in the mempool is ignored
+    m_node.validation_signals->TransactionRemovedFromMempool(tx, MemPoolRemovalReason::EXPIRY, /*mempool_sequence=*/0);
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    BOOST_CHECK(!removed_from_sets);
+    // The same goes for one reported as removed for a block
+    const auto* entry{WITH_LOCK(m_node.mempool->cs, return m_node.mempool->GetEntry(tx->GetHash()))};
+    m_node.validation_signals->MempoolTransactionsRemovedForBlock(std::make_shared<const CBlock>(), {RemovedMempoolTransactionInfo{*entry}}, /*block_height=*/1);
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    BOOST_CHECK(!removed_from_sets);
+
+    // Once it actually leaves the mempool, it leaves the set
+    WITH_LOCK(m_node.mempool->cs, m_node.mempool->removeRecursive(*tx, MemPoolRemovalReason::EXPIRY));
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    BOOST_CHECK(removed_from_sets);
+
+    m_node.validation_signals->UnregisterValidationInterface(m_node.peerman.get());
 }
 
 // A transaction that leaves the mempool and is resubmitted is a new mempool entry: we do not serve
