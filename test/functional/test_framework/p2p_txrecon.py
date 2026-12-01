@@ -30,7 +30,9 @@ BYTES_PER_SKETCH_CAPACITY = int(FIELD_BITS / 8)
 # simulations.
 RECON_Q = 0.25
 
-MAX_SKETCH_CAPACITY = 2 << 12
+# Taken from txreconciliation_impl.h
+MAX_RECONSET_SIZE = 3000
+MAX_SKETCH_CAPACITY = MAX_RECONSET_SIZE + 1
 RECON_FALSE_POSITIVE_COEF = 16
 
 # Average inventory trickle (Poisson) intervals, taken from net_processing.cpp.

@@ -18,7 +18,7 @@ using namespace node;
 // Reconciliation cost is dominated by sketch decoding, whose complexity is quadratic in the sketch
 // capacity (see src/minisketch/README.md). The capacity is chosen by the sending peer, so these
 // benchmarks bound the work a single message can impose on the message processing thread. Capacities
-// span from a typical round up to MAX_SKETCH_CAPACITY and the MAX_SKETCH_CAPACITY * 2 an extension may reach
+// span from a typical round up to MAX_SKETCH_CAPACITY, the most we decode from a single sketch
 static void ReconcileSketchDecode(benchmark::Bench& bench, uint32_t capacity)
 {
     // Worst case: the symmetric difference exactly fills the sketch, so decode does the full amount
@@ -41,9 +41,7 @@ static void ReconcileSketchDecode(benchmark::Bench& bench, uint32_t capacity)
 // A typical round: at ~7 tx/s over the 30s reconciliation interval both sets hold ~210 txs, and
 // EstimateSketchCapacity with q=0.25 yields ceil(0.25 * 210) + 1 ~= 54.
 static void ReconcileSketchDecodeTypical(benchmark::Bench& bench) { ReconcileSketchDecode(bench, 54); }
-static void ReconcileSketchDecodeReconSetMax(benchmark::Bench& bench) { ReconcileSketchDecode(bench, MAX_RECONSET_SIZE + 1); }
 static void ReconcileSketchDecodeMaxCapacity(benchmark::Bench& bench) { ReconcileSketchDecode(bench, MAX_SKETCH_CAPACITY); }
-static void ReconcileSketchDecodeExtensionMax(benchmark::Bench& bench) { ReconcileSketchDecode(bench, MAX_SKETCH_CAPACITY * 2); }
 
 // Responder cost: building a sketch (linear in capacity per element)
 static void ReconcileSketchConstruct(benchmark::Bench& bench, uint32_t capacity)
@@ -55,10 +53,8 @@ static void ReconcileSketchConstruct(benchmark::Bench& bench, uint32_t capacity)
     });
 }
 
-static void ReconcileSketchConstructReconSetMax(benchmark::Bench& bench) { ReconcileSketchConstruct(bench, MAX_RECONSET_SIZE + 1); }
+static void ReconcileSketchConstructMaxCapacity(benchmark::Bench& bench) { ReconcileSketchConstruct(bench, MAX_SKETCH_CAPACITY); }
 
 BENCHMARK(ReconcileSketchDecodeTypical);
-BENCHMARK(ReconcileSketchDecodeReconSetMax);
 BENCHMARK(ReconcileSketchDecodeMaxCapacity);
-BENCHMARK(ReconcileSketchDecodeExtensionMax);
-BENCHMARK(ReconcileSketchConstructReconSetMax);
+BENCHMARK(ReconcileSketchConstructMaxCapacity);

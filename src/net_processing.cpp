@@ -5485,15 +5485,8 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
         auto result = m_txreconciliation->HandleSketch(pfrom.GetId(), skdata);
         if (auto handle_sketch_result = std::get_if<node::HandleSketchResult>(&result)) {
-            if (handle_sketch_result->m_succeeded.has_value()) {
-                // Handles both successful and failed reconciliation (but not the case per which we want to request extension).
-                MakeAndPushMessage(pfrom, NetMsgType::RECONCILDIFF, handle_sketch_result->m_succeeded.value(), handle_sketch_result->m_txs_to_request);
-                AnnounceReconciliationTxs(handle_sketch_result->m_txs_to_announce, pfrom);
-            } else {
-                // No final result means we should request sketch extension to make another
-                // reconciliation attempt without losing the initial data.
-                MakeAndPushMessage(pfrom, NetMsgType::REQSKETCHEXT);
-            }
+            MakeAndPushMessage(pfrom, NetMsgType::RECONCILDIFF, handle_sketch_result->m_succeeded, handle_sketch_result->m_txs_to_request);
+            AnnounceReconciliationTxs(handle_sketch_result->m_txs_to_announce, pfrom);
         } else {
             // Disconnect peers that send reconciliation sketch violating the protocol.
             LogDebug(BCLog::NET, "sketch from peer=%d violates reconciliation protocol; disconnecting\n", pfrom.GetId());
@@ -5503,23 +5496,11 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         return;
     }
 
+    // We don't support sketch extensions: a failed initial decode falls back to announcing the
+    // whole set, and we never request one ourselves.
     if (msg_type == NetMsgType::REQSKETCHEXT) {
-        if (auto error = m_txreconciliation->HandleExtensionRequest(pfrom.GetId())) {
-            switch(error.value()) {
-                case node::ReconciliationError::NOT_FOUND:
-                    LogInfo("Peer is requesting a reconciliation extension but never registered, %s\n", pfrom.DisconnectMsg());
-                    break;
-                case node::ReconciliationError::WRONG_PHASE:
-                    LogInfo("Peer is requesting a reconciliation extension out of order, %s\n", pfrom.DisconnectMsg());
-                    break;
-                case node::ReconciliationError::WRONG_ROLE:
-                    LogInfo("Peer is requesting a reconciliation extension but we are the initiator, %s\n", pfrom.DisconnectMsg());
-                    break;
-                case node::ReconciliationError::PROTOCOL_VIOLATION:
-                default: break; // No other error is returned by HandleExtensionRequest
-            }
-            pfrom.fDisconnect = true;
-        }
+        LogInfo("Peer is requesting a sketch extension, which we don't support, %s\n", pfrom.DisconnectMsg());
+        pfrom.fDisconnect = true;
         return;
     }
 

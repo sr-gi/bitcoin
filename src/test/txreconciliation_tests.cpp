@@ -544,8 +544,8 @@ BOOST_AUTO_TEST_CASE(RemoveFromSetsTest)
     BOOST_CHECK(!tracker.TryRemovingFromSet(peer_id0, wtxid));
     BOOST_CHECK(!tracker.TryRemovingFromSet(peer_id1, wtxid));
 
-    // A transaction we already sketched stays in the snapshot, so that a sketch extension still
-    // describes the same elements, but it must no longer be announced
+    // A transaction we already sketched stays in the snapshot, so that it keeps matching the sketch
+    // we sent, but it must no longer be announced
     tracker.PreRegisterPeer(peer_id2);
     BOOST_REQUIRE(!tracker.RegisterPeer(peer_id2, /*is_peer_inbound=*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
     const auto sketched_txs{AddTxsToReconSet(tracker, peer_id2, 5)};
@@ -559,41 +559,6 @@ BOOST_AUTO_TEST_CASE(RemoveFromSetsTest)
     const auto announced{std::get<std::vector<Wtxid>>(tracker.HandleReconcilDiff(peer_id2, /*recon_result=*/false, none))};
     BOOST_CHECK_EQUAL(announced.size(), sketched_txs.size() - 1);
     BOOST_CHECK(std::ranges::find(announced, sketched_txs[0]) == announced.end());
-}
-
-// A transaction leaving the mempool should be removed from the reconciliation sets, but it should not affect the extensions.
-BOOST_AUTO_TEST_CASE(RemoveFromSetsKeepsExtensionConsistentTest)
-{
-    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
-    NodeId peer_id0 = 0;
-    const std::vector<uint32_t> none{};
-    std::vector<uint8_t> extensions[2];
-
-    tracker.PreRegisterPeer(peer_id0);
-    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
-
-    // Two rounds over the same transactions. One of the rounds triggers a removal after the snapshop is created,
-    // while the first does not.
-    for (int round = 0; round < 2; ++round) {
-        const auto txs{AddTxsToReconSet(tracker, peer_id0, 5)};
-        BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size=*/5, Q).has_value());
-        std::vector<uint8_t> base_skdata{};
-        BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, base_skdata));
-        BOOST_REQUIRE(!base_skdata.empty());
-
-        // The node should have snapsotted the set. Trigger removal for one of the iters.
-        if (round == 1) tracker.RemoveFromSets({txs[0]});
-
-        BOOST_REQUIRE(!tracker.HandleExtensionRequest(peer_id0).has_value());
-        BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, extensions[round]));
-        BOOST_REQUIRE(!extensions[round].empty());
-
-        // Finish the round so the next one starts from a clean state
-        BOOST_REQUIRE(std::holds_alternative<std::vector<Wtxid>>(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/false, none)));
-    }
-
-    // Removing after the snapshop should have no effect on the extension.
-    BOOST_CHECK(extensions[1] == extensions[0]);
 }
 
 // Once a peer's reconciliation set is full, further transactions have to be fanned out instead.
@@ -754,10 +719,25 @@ BOOST_AUTO_TEST_CASE(HandleReconciliationRequestClampsSetSizeTest)
     };
 
     // Claiming far more than we would ever hold is answered exactly as if the peer had claimed our
-    // own limit, rather than driving the estimate up to MAX_SKETCH_CAPACITY.
+    // own limit, rather than driving the estimate up.
     const auto at_limit{responded_capacity(static_cast<uint16_t>(MAX_RECONSET_SIZE))};
     BOOST_CHECK_EQUAL(responded_capacity(65535), at_limit);
-    BOOST_CHECK_LT(at_limit, MAX_SKETCH_CAPACITY);
+    BOOST_CHECK_LE(at_limit, MAX_SKETCH_CAPACITY);
+}
+
+// With both sets full and q at its maximum the estimate reaches its largest value, which must be
+// exactly MAX_SKETCH_CAPACITY so a peer applying the same limit never truncates our sketches.
+BOOST_AUTO_TEST_CASE(MaxEstimatedSketchCapacityTest)
+{
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    tracker.PreRegisterPeer(peer_id0);
+    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+    AddTxsToReconSet(tracker, peer_id0, MAX_RECONSET_SIZE);
+    BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, static_cast<uint16_t>(MAX_RECONSET_SIZE), Q_PRECISION).has_value());
+    std::vector<uint8_t> skdata{};
+    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+    BOOST_CHECK_EQUAL(skdata.size() / BYTES_PER_SKETCH_CAPACITY, MAX_SKETCH_CAPACITY);
 }
 
 BOOST_AUTO_TEST_CASE(ShouldRespondToReconciliationRequestTest)
@@ -813,20 +793,6 @@ BOOST_AUTO_TEST_CASE(ShouldRespondToReconciliationRequestTest)
     tracker.PreRegisterPeer(peer_id1);
     BOOST_REQUIRE(!tracker.RegisterPeer(peer_id1, /*is_peer_inbound*/false, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
     BOOST_REQUIRE(!tracker.ShouldRespondToReconciliationRequest(peer_id1, skdata));
-
-    // Test extension requests
-    NodeId peer_id2 = 2;
-    tracker.PreRegisterPeer(peer_id2);
-    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id2, /*is_peer_inbound*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
-    // There needs to be data in both sets for the phase to move towards extension, otherwise we'll shortcut
-    BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id2, /*peer_recon_set_size*/10, Q).has_value());
-    tracker.AddToSet(peer_id2, Wtxid::FromUint256(frc.rand256()));
-
-    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id2, skdata));
-    BOOST_REQUIRE(!tracker.HandleExtensionRequest(peer_id2).has_value());
-    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id2, skdata));
-    // Once the phase has advanced, we won't respond again
-    BOOST_REQUIRE(!tracker.ShouldRespondToReconciliationRequest(peer_id2, skdata));
 }
 
 BOOST_AUTO_TEST_CASE(HandleSketchBasicFlowTest)
@@ -879,7 +845,7 @@ BOOST_AUTO_TEST_CASE(HandleSketchTest)
     // This will trigger the peer sending all their pending transactions to us
     std::vector<uint8_t> skdata(BYTES_PER_SKETCH_CAPACITY, 0);
     auto result = std::get<HandleSketchResult>(tracker.HandleSketch(peer_id0, skdata));
-    BOOST_REQUIRE_EQUAL(result.m_succeeded, std::optional(false));
+    BOOST_REQUIRE(!result.m_succeeded);
     BOOST_REQUIRE(result.m_txs_to_announce.empty());
     BOOST_REQUIRE(result.m_txs_to_request.empty());
 
@@ -890,7 +856,7 @@ BOOST_AUTO_TEST_CASE(HandleSketchTest)
     std::vector<Wtxid> added_txs = AddTxsToReconSet(tracker, peer_id0, n_txs_to_add);
 
     result = std::get<HandleSketchResult>(tracker.HandleSketch(peer_id0, skdata));
-    BOOST_REQUIRE_EQUAL(result.m_succeeded, std::optional(false));
+    BOOST_REQUIRE(!result.m_succeeded);
     BOOST_REQUIRE(std::is_permutation(result.m_txs_to_announce.begin(), result.m_txs_to_announce.end(), added_txs.begin(), added_txs.end()));
     BOOST_REQUIRE(result.m_txs_to_request.empty());
      // After a successful reconciliation, the sets are emptied
@@ -906,18 +872,47 @@ BOOST_AUTO_TEST_CASE(HandleSketchTest)
     skdata.push_back(0);
     BOOST_REQUIRE_EQUAL(std::get<ReconciliationError>(tracker.HandleSketch(peer_id0, skdata)), ReconciliationError::PROTOCOL_VIOLATION);
 
-    // Over the limit
-    skdata.resize((MAX_SKETCH_CAPACITY + 1) * BYTES_PER_SKETCH_CAPACITY, 0);
-    BOOST_REQUIRE_EQUAL(std::get<ReconciliationError>(tracker.HandleSketch(peer_id0, skdata)), ReconciliationError::PROTOCOL_VIOLATION);
-
-    // Exactly at the limit is still valid, so it must be handled rather than rejected. Use a
-    // separate peer so peer_id0's reconciliation state is left untouched.
+    // Exactly at the limit is valid, so it must be handled rather than rejected. Use separate peers
+    // from here on so peer_id0's reconciliation state is left untouched.
     NodeId peer_id1 = 1;
     tracker.PreRegisterPeerWithSalt(peer_id1, local_salt);
     BOOST_REQUIRE(!tracker.RegisterPeer(peer_id1, /*is_peer_inbound=*/false, TXRECONCILIATION_VERSION, remote_salt).has_value());
     BOOST_REQUIRE(std::holds_alternative<ReconCoefficients>(tracker.InitiateReconciliationRequest(peer_id1)));
     std::vector<uint8_t> at_limit(MAX_SKETCH_CAPACITY * BYTES_PER_SKETCH_CAPACITY, 0);
     BOOST_REQUIRE(std::holds_alternative<HandleSketchResult>(tracker.HandleSketch(peer_id1, at_limit)));
+
+    // Over the limit is not a protocol violation either (BIP-330 sets no limit): we decode only the
+    // first MAX_SKETCH_CAPACITY elements, which are a valid sketch over the same set.
+    NodeId peer_id2 = 2;
+    tracker.PreRegisterPeerWithSalt(peer_id2, local_salt);
+    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id2, /*is_peer_inbound=*/false, TXRECONCILIATION_VERSION, remote_salt).has_value());
+    BOOST_REQUIRE(std::holds_alternative<ReconCoefficients>(tracker.InitiateReconciliationRequest(peer_id2)));
+    const auto peer2_txs{AddTxsToReconSet(tracker, peer_id2, 10)};
+    Minisketch oversized = node::MakeMinisketch32(MAX_SKETCH_CAPACITY + 100);
+    // The peer knows our first 5 transactions, plus one we don't know
+    for (size_t i = 0; i < 5; ++i) oversized.Add(state.ComputeShortID(peer2_txs[i]));
+    const uint32_t unknown_short_id{state.ComputeShortID(Wtxid::FromUint256(frc.rand256()))};
+    oversized.Add(unknown_short_id);
+    result = std::get<HandleSketchResult>(tracker.HandleSketch(peer_id2, oversized.Serialize()));
+    BOOST_REQUIRE(result.m_succeeded);
+    BOOST_REQUIRE(result.m_txs_to_request == std::vector<uint32_t>{unknown_short_id});
+    BOOST_REQUIRE(std::is_permutation(result.m_txs_to_announce.begin(), result.m_txs_to_announce.end(), peer2_txs.begin() + 5, peer2_txs.end()));
+
+    // A truncated sketch that fails to decode (here, garbage) ends the round as a failure, and we
+    // announce everything.
+    NodeId peer_id3 = 3;
+    tracker.PreRegisterPeerWithSalt(peer_id3, local_salt);
+    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id3, /*is_peer_inbound=*/false, TXRECONCILIATION_VERSION, remote_salt).has_value());
+    BOOST_REQUIRE(std::holds_alternative<ReconCoefficients>(tracker.InitiateReconciliationRequest(peer_id3)));
+    const auto peer3_txs{AddTxsToReconSet(tracker, peer_id3, 10)};
+    std::vector<uint8_t> garbage((MAX_SKETCH_CAPACITY + 1) * BYTES_PER_SKETCH_CAPACITY);
+    for (auto& byte : garbage) byte = frc.randbits<8>();
+    result = std::get<HandleSketchResult>(tracker.HandleSketch(peer_id3, garbage));
+    BOOST_REQUIRE(!result.m_succeeded);
+    BOOST_REQUIRE(result.m_txs_to_request.empty());
+    BOOST_REQUIRE(std::is_permutation(result.m_txs_to_announce.begin(), result.m_txs_to_announce.end(), peer3_txs.begin(), peer3_txs.end()));
+    // The round is over, so a new one can be initiated
+    BOOST_REQUIRE(std::holds_alternative<ReconCoefficients>(tracker.InitiateReconciliationRequest(peer_id3)));
 
     // If the peer sketch has data and we also have data for the peer, we reconcile normally:
     // Create a valid sketch with part of the data we have for the peer. Give enough capacity for
@@ -950,74 +945,25 @@ BOOST_AUTO_TEST_CASE(HandleSketchTest)
     }
 
     result = std::get<HandleSketchResult>(tracker.HandleSketch(peer_id0, remote_sketch.Serialize()));
-    BOOST_REQUIRE(result.m_succeeded == std::optional(true));
+    BOOST_REQUIRE(result.m_succeeded);
     BOOST_REQUIRE(std::is_permutation(result.m_txs_to_request.begin(), result.m_txs_to_request.end(), expected_txs_to_request.begin(), expected_txs_to_request.end()));
     BOOST_REQUIRE(std::is_permutation(result.m_txs_to_announce.begin(), result.m_txs_to_announce.end(), expected_txs_to_announce.begin(), expected_txs_to_announce.end()));
 
     // The phase has also reset when succeeding and not short-cutting
     BOOST_REQUIRE_EQUAL(std::get<ReconciliationError>(tracker.HandleSketch(peer_id0, remote_sketch.Serialize())), ReconciliationError::WRONG_PHASE);
 
-    // If the difference in sketches is over the sketch capacity, reconciliation will fail and the node will prepare for an extension
+    // If the difference in sketches is over the sketch capacity, reconciliation fails and we
+    // announce everything we have for the peer
     BOOST_REQUIRE(std::holds_alternative<ReconCoefficients>(tracker.InitiateReconciliationRequest(peer_id0))); // Re set the peer's phase
     added_txs = AddTxsToReconSet(tracker, peer_id0, n_txs_to_add); // Sets are cleared after reconciliation, so add more txs
-    // Adding a single more transaction will trigger an extension
+    // Adding a single more transaction takes the difference over the capacity
     remote_sketch.Add(frc.rand32());
     result = std::get<HandleSketchResult>(tracker.HandleSketch(peer_id0, remote_sketch.Serialize()));
-    BOOST_REQUIRE(!result.m_succeeded.has_value());
-    BOOST_REQUIRE(result.m_txs_to_announce.empty());
+    BOOST_REQUIRE(!result.m_succeeded);
+    BOOST_REQUIRE(std::is_permutation(result.m_txs_to_announce.begin(), result.m_txs_to_announce.end(), added_txs.begin(), added_txs.end()));
     BOOST_REQUIRE(result.m_txs_to_request.empty());
-    // Trying to initiate again will fail because we are waiting for an extension
-    BOOST_REQUIRE_EQUAL(std::get<ReconciliationError>(tracker.InitiateReconciliationRequest(peer_id0)), ReconciliationError::WRONG_PHASE);
-}
-
-BOOST_AUTO_TEST_CASE(HandleExtensionRequestTest)
-{
-    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
-    NodeId peer_id0 = 0;
-    std::vector<uint8_t> skdata{};
-
-    // An extension request cannot be initiated with a non-fully registered peer
-    BOOST_REQUIRE_EQUAL(tracker.HandleExtensionRequest(peer_id0).value(), ReconciliationError::NOT_FOUND);
-    tracker.PreRegisterPeer(peer_id0);
-    BOOST_REQUIRE_EQUAL(tracker.HandleExtensionRequest(peer_id0).value(), ReconciliationError::NOT_FOUND);
-
-    // If the peer is registered but the reconciliation flow has not reached the extension phase we cannot reply to an extension
-    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id0, /*is_peer_inbound*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
-    BOOST_REQUIRE_EQUAL(tracker.HandleExtensionRequest(peer_id0).value(), ReconciliationError::WRONG_PHASE);
-
-    // Extensions are not allowed if the peer didn't have anything to send us
-    BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, 0, Q).has_value());
-    std::vector<Wtxid> added_txs = AddTxsToReconSet(tracker, peer_id0, 10);
-    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
-    BOOST_REQUIRE_EQUAL(tracker.HandleExtensionRequest(peer_id0).value(), ReconciliationError::PROTOCOL_VIOLATION);
-    BOOST_REQUIRE(tracker.ForgetPeer(peer_id0));
-
-    // Nor if we didn't have anything to send them
-    tracker.PreRegisterPeer(peer_id0);
-    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id0, /*is_peer_inbound*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
-    BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, 10, Q).has_value());
-    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
-    BOOST_REQUIRE_EQUAL(tracker.HandleExtensionRequest(peer_id0).value(), ReconciliationError::PROTOCOL_VIOLATION);
-    BOOST_REQUIRE(tracker.ForgetPeer(peer_id0));
-
-    // If there is data for both, and we are in the right phase, extension should be allowed
-    tracker.PreRegisterPeer(peer_id0);
-    BOOST_REQUIRE(skdata.empty());
-    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id0, /*is_peer_inbound*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
-    BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, 10, Q).has_value());
-    added_txs = AddTxsToReconSet(tracker, peer_id0, 10);
-    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
-    BOOST_REQUIRE(!skdata.empty());
-    BOOST_REQUIRE(!tracker.HandleExtensionRequest(peer_id0).has_value());
-
-    // Once the request is dealt with, the phase moves to EXT_REQUESTED, an a subsequent requests are not allowed
-    BOOST_REQUIRE_EQUAL(tracker.HandleExtensionRequest(peer_id0).value(), ReconciliationError::WRONG_PHASE);
-
-    // We only handle extension requests if they are the initiator
-    BOOST_REQUIRE(tracker.ForgetPeer(peer_id0));
-    tracker.PreRegisterPeer(peer_id0);
-    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id0, /*is_peer_inbound*/false, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
-    BOOST_REQUIRE_EQUAL(tracker.HandleExtensionRequest(peer_id0).value(), ReconciliationError::WRONG_ROLE);
+    // The round is over, so a new one can be initiated
+    BOOST_REQUIRE(std::holds_alternative<ReconCoefficients>(tracker.InitiateReconciliationRequest(peer_id0)));
 }
 
 // Test that a peer can only ask for short ids it learned from the sketch we sent
@@ -1065,30 +1011,6 @@ BOOST_AUTO_TEST_CASE(HandleReconcilDiffBoundsShortIDsTest)
     const std::vector<uint32_t> asked{state.ComputeShortID(peer1_txs[0])};
     BOOST_CHECK_EQUAL(std::get<ReconciliationError>(tracker.HandleReconcilDiff(peer_id1, /*recon_result=*/true, asked)),
                       ReconciliationError::PROTOCOL_VIOLATION);
-
-    // After an extension we sent a sketch of twice the original capacity, so the peer may ask for
-    // twice as many short ids
-    NodeId peer_id2 = 2;
-    tracker.PreRegisterPeerWithSalt(peer_id2, local_salt);
-    BOOST_REQUIRE(!tracker.RegisterPeer(peer_id2, /*is_peer_inbound=*/true, TXRECONCILIATION_VERSION, remote_salt).has_value());
-    const auto peer2_txs{AddTxsToReconSet(tracker, peer_id2, 10)};
-    BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id2, /*peer_recon_set_size=*/10, Q).has_value());
-    std::vector<uint8_t> base_skdata{};
-    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id2, base_skdata));
-    const size_t base_capacity{base_skdata.size() / BYTES_PER_SKETCH_CAPACITY};
-    BOOST_REQUIRE(base_capacity > 0);
-    BOOST_REQUIRE(!tracker.HandleExtensionRequest(peer_id2).has_value());
-    std::vector<uint8_t> ext_skdata{};
-    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id2, ext_skdata));
-
-    // Beyond the doubled capacity is still a protocol violation
-    const std::vector<uint32_t> beyond_doubled(2 * base_capacity + 1, state.ComputeShortID(peer2_txs[0]));
-    BOOST_CHECK_EQUAL(std::get<ReconciliationError>(tracker.HandleReconcilDiff(peer_id2, /*recon_result=*/true, beyond_doubled)),
-                      ReconciliationError::PROTOCOL_VIOLATION);
-
-    // But more than the original capacity is now allowed
-    const std::vector<uint32_t> over_base(base_capacity + 1, state.ComputeShortID(peer2_txs[0]));
-    BOOST_CHECK(std::holds_alternative<std::vector<Wtxid>>(tracker.HandleReconcilDiff(peer_id2, /*recon_result=*/true, over_base)));
 }
 
 BOOST_AUTO_TEST_CASE(HandleReconcilDiffEmptySketchTest)
@@ -1137,13 +1059,10 @@ BOOST_AUTO_TEST_CASE(HandleReconcilDiffBasicFlowTest)
     BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
     BOOST_REQUIRE(std::holds_alternative<std::vector<Wtxid>>(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/false, missing_short_ids)));
 
-    // Same applies to extensions, we only handle a diff after an extension if we are in the proper phase
-    // (we made the previous diff fail so we don't need to re-register)
+    // A successful diff requires data to be in both sets during the request (we made the previous
+    // diff fail so we don't need to re-register)
     BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size*/10, Q).has_value());
-    std::vector<Wtxid> added_txs = AddTxsToReconSet(tracker, peer_id0, 10);
-    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
-    // Handle a diff from extension. This requires data to be in both sets during the initial request
-    BOOST_REQUIRE(!tracker.HandleExtensionRequest(peer_id0).has_value());
+    AddTxsToReconSet(tracker, peer_id0, 10);
     BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
     BOOST_REQUIRE(std::holds_alternative<std::vector<Wtxid>>(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/true, missing_short_ids)));
 
@@ -1210,34 +1129,30 @@ BOOST_AUTO_TEST_CASE(HandleReconcilDiffTest)
 
     // Here, recon_result must be true, otherwise we will reply with all known wtxids, as in the previous test.
     // The peer must also report a non-zero set size, otherwise we would send no sketch at all and it
-    // could not have learned any short id to ask for (same reasoning as the extension case below).
+    // could not have learned any short id to ask for.
     BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size*/1, Q).has_value());
     BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
     result = std::get<std::vector<Wtxid>>(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/true, peer_missing_short_ids));
     BOOST_REQUIRE(std::is_permutation(result.begin(), result.end(), peer_missing_wtxid.begin(), peer_missing_wtxid.end()));
 
-    // We may also need to handle a reconciliation difference in an extension phase.
-    // For this to work, we need both recon_result being true and the peer needs to have reported a non-zero set size,
-    // otherwise, we would have never created (and snapshotted) an original sketch, and the extension would be rejected
-    BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size*/10, Q).has_value());
-
-    // Add a couple of transactions to missing so we have something to compare to
+    // Transactions added after we sent the sketch are not part of this round: they are neither
+    // announced when it is finalized, nor requestable by short id, but kept for the next round.
     added_txs = AddTxsToReconSet(tracker, peer_id0, tx_count);
-    peer_missing_wtxid.clear();
-    peer_missing_short_ids.clear();
-    for (size_t i=0; i<5; i++) { // We know tx_count is at least 10, so half should do
-        auto short_id = state.ComputeShortID(added_txs[i]);
-        // Make sure there are no collisions
-        if (auto it = std::find(peer_missing_short_ids.begin(), peer_missing_short_ids.end(), short_id); it == peer_missing_short_ids.end()) {
-            peer_missing_short_ids.push_back(short_id);
-            peer_missing_wtxid.push_back(added_txs[i]);
-        }
+    BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size*/10, Q).has_value());
+    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+    std::vector<Wtxid> late_txs;
+    while (late_txs.size() < 5) {
+        const auto wtxid{Wtxid::FromUint256(frc.rand256())};
+        if (!tracker.AddToSet(peer_id0, wtxid).has_value()) late_txs.push_back(wtxid);
     }
+    const std::vector<uint32_t> late_short_ids{state.ComputeShortID(late_txs[0])};
+    result = std::get<std::vector<Wtxid>>(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/true, late_short_ids));
+    BOOST_REQUIRE(result.empty());
 
+    // In the next round they are sketched, and announced if the round fails
+    BOOST_REQUIRE(!tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size*/10, Q).has_value());
     BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
-    BOOST_REQUIRE(!tracker.HandleExtensionRequest(peer_id0).has_value());
-    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
-    result = std::get<std::vector<Wtxid>>(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/true, peer_missing_short_ids));
-    BOOST_REQUIRE(std::is_permutation(result.begin(), result.end(), peer_missing_wtxid.begin(), peer_missing_wtxid.end()));
+    result = std::get<std::vector<Wtxid>>(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/false, missing_short_ids));
+    BOOST_REQUIRE(std::is_permutation(result.begin(), result.end(), late_txs.begin(), late_txs.end()));
 }
 BOOST_AUTO_TEST_SUITE_END()

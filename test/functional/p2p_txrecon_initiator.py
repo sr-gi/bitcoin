@@ -97,6 +97,33 @@ class ReconciliationInitiatorTest(ReconciliationTest):
         # Clear peer. Wait for the node to drop it too, since the next test connects to the same address.
         self.test_node.disconnect_p2ps()
 
+    def test_reconciliation_initiator_flow_decode_failure(self):
+        self.log.info('Testing reconciliation flow when the sketch cannot be decoded')
+        peer = self.test_node.add_outbound_p2p_connection(TxReconTestP2PConn(), p2p_idx=0, connection_type="outbound-full-recon")
+
+        # Both sides have transactions the other lacks, more than the sketch we'll send can decode
+        mininode_unique_txs, node_unique_txs, _ = self.generate_txs(self.wallet, 5, 5, 0)
+        self.bump_mocktime_past_trickle(OUTBOUND_INVENTORY_BROADCAST_INTERVAL)
+        peer.sync_with_ping()
+        self.wait_for_reqtxrcncl(peer)
+        with self.test_node.assert_debug_log(['has failed, announcing all']):
+            self.send_sketch_from(peer, [tx.wtxid_int for tx in mininode_unique_txs], [], capacity=1)
+            self.wait_until(lambda: len(peer.last_reconcildiff) > 0)
+
+        # There are no extensions: the node reports the failure straight away, asking for nothing
+        recon_diff = self.wait_for_reconcildiff(peer)
+        expected_diff = msg_reconcildiff()
+        expected_diff.success = 0
+        expected_diff.ask_shortids = []
+        assert_equal(recon_diff, expected_diff)
+        assert not peer.last_reqsketchext
+
+        # And announces everything it had for us
+        node_unique_wtxids = set([tx.wtxid_int for tx in node_unique_txs])
+        self.wait_for_inv(peer, node_unique_wtxids)
+
+        self.test_node.disconnect_p2ps()
+
     def test_reconciliation_initiator_flow_interleaved_txs(self):
         peers = [self.test_node.add_outbound_p2p_connection(TxReconTestP2PConn(), p2p_idx=i, connection_type="outbound-full-recon") for i in range(3)]
 
@@ -183,16 +210,18 @@ class ReconciliationInitiatorTest(ReconciliationTest):
         peer.send_reconcildiff(True, [])
         peer.wait_for_disconnect()
 
-        # Test disconnect on SKETCH that exceeds maximum capacity
-        self.log.info('Testing protocol violation: sending SKETCH exceeding the maximum capacity')
+        # A SKETCH over our maximum capacity is not a protocol violation (BIP-330 sets no limit): it
+        # is truncated to MAX_SKETCH_CAPACITY and the round completes.
+        self.log.info('Testing a SKETCH exceeding the maximum capacity is handled, not a protocol violation')
         peer = self.test_node.add_outbound_p2p_connection(TxReconTestP2PConn(), p2p_idx=0, connection_type="outbound-full-recon")
-        # Do the reconciliation dance until announcing the SKETCH
         self.test_node.bumpmocktime(RECON_REQUEST_INTERVAL)
         peer.sync_with_ping()
         self.wait_for_reqtxrcncl(peer)
-        # Send an over-sized sketch (over the maximum allowed capacity)
         peer.send_sketch([0] * ((MAX_SKETCH_CAPACITY + 1) * BYTES_PER_SKETCH_CAPACITY))
-        peer.wait_for_disconnect()
+        self.wait_for_reconcildiff(peer)
+        peer.sync_with_ping()
+        assert peer.is_connected
+        self.test_node.disconnect_p2ps()
 
         # Test disconnect on a SKETCH that is not a whole number of sketch elements
         self.log.info('Testing protocol violation: sending a malformed SKETCH')
@@ -227,8 +256,8 @@ class ReconciliationInitiatorTest(ReconciliationTest):
 
         self.test_node.disconnect_p2ps()
 
-    def test_reconciliation_initiator_no_extension(self, n_mininode, n_node, n_shared):
-        self.log.info('Testing reconciliation flow without extensions')
+    def test_reconciliation_initiator_flow(self, n_mininode, n_node, n_shared):
+        self.log.info('Testing reconciliation flow')
         # Use 4 peers (MAX_OUTBOUND_FULL_RECON_CONNECTIONS). All are reconciliation
         peers = [self.test_node.add_outbound_p2p_connection(TxReconTestP2PConn(), p2p_idx=i, connection_type="outbound-full-recon") for i in range(4)]
 
@@ -286,13 +315,11 @@ class ReconciliationInitiatorTest(ReconciliationTest):
         self.generate(self.wallet, 512)
 
         self.test_reconciliation_initiator_flow_empty_sketch()
+        self.test_reconciliation_initiator_flow_decode_failure()
         self.test_reconciliation_initiator_flow_interleaved_txs()
         self.test_reconciliation_initiator_protocol_violations()
         self.test_reconciliation_initiator_pre_verack_peer_does_not_block_queue()
-        self.test_reconciliation_initiator_no_extension(3, 3, 20)
-
-        # TODO: Add more cases, potentially including also extensions
-        # if we end up not dropping them from the PR
+        self.test_reconciliation_initiator_flow(3, 3, 20)
 
 
 if __name__ == '__main__':

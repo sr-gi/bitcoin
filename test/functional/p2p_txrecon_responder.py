@@ -197,8 +197,17 @@ class ReconciliationResponderTest(ReconciliationTest):
             self.send_reconcildiff_from(peer, 2, [])
             peer.wait_for_disconnect()
 
-    def test_reconciliation_responder_flow_no_extension(self, n_mininode, n_node, n_shared):
-        self.log.info('Testing reconciliation flow without extensions')
+        # Sketch extensions are not supported, so requesting one disconnects, even mid-round
+        self.log.info('Testing protocol violation: sending REQSKETCHEXT')
+        peer = self.test_node.add_p2p_connection(TxReconTestP2PConn())
+        peer.send_reqtxrcncl(0, wire_q())
+        self.wait_for_sketch(peer)
+        with self.test_node.assert_debug_log(["Peer is requesting a sketch extension, which we don't support"]):
+            peer.send_reqsketchext()
+            peer.wait_for_disconnect()
+
+    def test_reconciliation_responder_flow(self, n_mininode, n_node, n_shared):
+        self.log.info('Testing reconciliation flow')
         peer = self.test_node.add_p2p_connection(TxReconTestP2PConn())
 
         # Generate and submit transactions. Sharing most of them keeps the difference decodable.
@@ -316,12 +325,9 @@ class ReconciliationResponderTest(ReconciliationTest):
         self.test_reconciliation_responder_flow_empty_sketch()
         self.test_reconciliation_responder_flow_interleaved_txs()
         self.test_reconciliation_responder_protocol_violations()
-        self.test_reconciliation_responder_flow_no_extension(3, 3, 20)
+        self.test_reconciliation_responder_flow(3, 3, 20)
         self.test_reconciliation_responder_mempool_removal()
         self.test_reconciliation_responder_feefilter()
-
-        # TODO: Add more cases, potentially including also extensions
-        # if we end up not dropping them from the PR
 
 
 if __name__ == '__main__':

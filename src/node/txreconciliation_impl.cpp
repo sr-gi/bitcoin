@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <span>
 #include <unordered_map>
 #include <variant>
 
@@ -42,13 +43,13 @@ uint32_t TxReconciliationState::EstimateSketchCapacity(size_t local_set_size) co
     const auto set_size_diff = static_cast<uint16_t>(std::abs(int(local_set_size) - int(m_remote_set_size)));
     const uint16_t min_size = std::min(uint16_t(local_set_size), m_remote_set_size);
     // Round up to match the bias the sender applied to q (check BIP-330) and to err on the side of a larger sketch
-    // (an under-estimate forces an extension round-trip).
+    // (an under-estimate makes decoding fail, falling back to announcing everything).
     const auto weighted_min_size = static_cast<uint32_t>(std::ceil(m_remote_q * min_size));
     const uint32_t estimated_diff = 1 + weighted_min_size + set_size_diff;
     return minisketch_compute_capacity(RECON_FIELD_SIZE, estimated_diff, RECON_FALSE_POSITIVE_COEF);
 }
 
-Minisketch TxReconciliationState::ComputeBaseSketch(uint32_t capacity)
+Minisketch TxReconciliationState::ComputeSketch(uint32_t capacity)
 {
     // Make sure the capacity is within bounds
     Assume(capacity > 0 && capacity <= MAX_SKETCH_CAPACITY);
@@ -62,28 +63,11 @@ Minisketch TxReconciliationState::ComputeBaseSketch(uint32_t capacity)
     return sketch;
 }
 
-Minisketch TxReconciliationState::ComputeExtendedSketch(uint32_t extended_capacity) const
+void TxReconciliationState::SnapshotLocalSet(uint16_t sketch_capacity)
 {
-    Assume(extended_capacity > 0);
-    // This can't happen because we should have terminated reconciliation early.
-    Assume(m_local_set_snapshot.size() > 0);
-
-    // For now, compute a sketch of twice the capacity were computed originally.
-    // TODO: optimize by computing the extension *on top* of the existent sketch
-    // instead of computing the lower order elements again. This may need upstream
-    // changes to minisketch.
-    Minisketch sketch = node::MakeMinisketch32(extended_capacity);
-
-    // We don't have to recompute short IDs here.
-    for (const auto& [short_id, wtxid] : m_short_id_mapping_snapshot) {
-        sketch.Add(short_id);
-    }
-    return sketch;
-}
-
-void TxReconciliationState::SnapshotLocalSet()
-{
+    Assume(!m_we_initiate);
     Assume(m_local_set_snapshot.empty());
+    m_capacity_snapshot = sketch_capacity;
     m_local_set_snapshot.insert(m_local_set.begin(), m_local_set.end());
     m_short_id_mapping_snapshot = m_short_id_mapping;
     m_local_set.clear();
@@ -92,26 +76,12 @@ void TxReconciliationState::SnapshotLocalSet()
 
 void TxReconciliationState::Clear()
 {
-    // If we are in the middle of an extension phase, we want to keep the data stored in the local
-    // set for the next round, as this contains transactions that have been received while reconciling
-    if (m_we_initiate && m_phase != ReconciliationPhase::EXT_REQUESTED) ClearLocalSet();
+    // As the initiator, the round is completed as soon as the sketch is received, so nothing can
+    // have been added to the set meanwhile. As the responder, the set holds transactions received
+    // after we sent our sketch (which were snapshotted), so it must be kept for the next round.
+    if (m_we_initiate) ClearLocalSet();
     ClearLocalSetSnapshot();
     m_phase = ReconciliationPhase::NONE;
-}
-
-void TxReconciliationState::PrepareForExtensionRequest(uint16_t sketch_capacity)
-{
-    Assume(!m_we_initiate);
-    // Remember the current capacity so we can double it if the Sketch decoding fails on the peer's end.
-    m_capacity_snapshot = sketch_capacity;
-    SnapshotLocalSet();
-}
-
-void TxReconciliationState::PrepareForExtensionResponse(const std::vector<uint8_t>& remote_sketch)
-{
-    Assume(m_we_initiate);
-    m_remote_sketch_snapshot = remote_sketch;
-    SnapshotLocalSet();
 }
 
 std::vector<Wtxid> TxReconciliationState::GetAllTransactions(bool from_snapshot) const
@@ -120,10 +90,8 @@ std::vector<Wtxid> TxReconciliationState::GetAllTransactions(bool from_snapshot)
                         std::vector<Wtxid>(m_local_set.begin(), m_local_set.end());
 }
 
-std::pair<std::vector<uint32_t>, std::vector<Wtxid>> TxReconciliationState::GetRelevantIDsFromShortIDs(const std::vector<uint64_t>& diff, bool from_snapshot) const
+std::pair<std::vector<uint32_t>, std::vector<Wtxid>> TxReconciliationState::GetRelevantIDsFromShortIDs(const std::vector<uint64_t>& diff) const
 {
-    const auto& working_mapping = from_snapshot ? m_short_id_mapping_snapshot : m_short_id_mapping;
-
     std::vector<Wtxid> remote_missing{};
     std::vector<uint32_t> local_missing{};
     // diff elements are 64-bit since Minisketch::Decode works with 64-bit elements, no matter what the field element size is.
@@ -131,8 +99,8 @@ std::pair<std::vector<uint32_t>, std::vector<Wtxid>> TxReconciliationState::GetR
     for (const auto& diff_short_id : diff) {
         // Make sure we are within the 32-bit range.
         Assume(diff_short_id <= std::numeric_limits<uint32_t>::max());
-        const auto local_tx = working_mapping.find(diff_short_id);
-        if (local_tx != working_mapping.end()) {
+        const auto local_tx = m_short_id_mapping.find(diff_short_id);
+        if (local_tx != m_short_id_mapping.end()) {
             remote_missing.push_back(local_tx->second);
         } else {
             local_missing.push_back(diff_short_id);
@@ -213,24 +181,23 @@ private:
         // The serialized remote sketch size needs to be a multiple of the sketch element size, otherwise we received a malformed sketch.
         if (skdata.size() % BYTES_PER_SKETCH_CAPACITY != 0) return ReconciliationError::PROTOCOL_VIOLATION;
 
-        auto remote_sketch_capacity = uint32_t(skdata.size() / BYTES_PER_SKETCH_CAPACITY);
-        // Protocol violation: our peer exceeded the sketch capacity, or sent a malformed sketch.
-        // TODO: benchmarks show decode is quadratic in capacity (~3s at MAX_SKETCH_CAPACITY), while a
-        // conformant peer never needs more than ~MAX_RECONSET_SIZE. Consider lowering this bound.
-        if (remote_sketch_capacity > MAX_SKETCH_CAPACITY) return ReconciliationError::PROTOCOL_VIOLATION;
+        // Bigger sketches are not a protocol violation (BIP-330 sets no limit), but we only decode up
+        // to MAX_SKETCH_CAPACITY: the first n elements of a sketch are a valid sketch of capacity n
+        // over the same set.
+        const auto remote_sketch_capacity = std::min(uint32_t(skdata.size() / BYTES_PER_SKETCH_CAPACITY), MAX_SKETCH_CAPACITY);
 
         std::optional<Minisketch> local_sketch, remote_sketch;
         if (remote_sketch_capacity != 0) {
-            remote_sketch = node::MakeMinisketch32(remote_sketch_capacity).Deserialize(skdata);
+            remote_sketch = node::MakeMinisketch32(remote_sketch_capacity).Deserialize(std::span{skdata}.first(remote_sketch_capacity * BYTES_PER_SKETCH_CAPACITY));
 
             if (!peer_state.m_local_set.empty()) {
-                local_sketch = peer_state.ComputeBaseSketch(remote_sketch_capacity);
+                local_sketch = peer_state.ComputeSketch(remote_sketch_capacity);
             }
         }
 
         std::vector<uint32_t> txs_to_request;
         std::vector<Wtxid> txs_to_announce;
-        std::optional<bool> result;
+        bool result{false};
 
         // Remote sketch is empty in two cases per which reconciliation is pointless:
         // 1. the peer has no transactions for us
@@ -239,10 +206,6 @@ private:
         if (!remote_sketch.has_value() || !local_sketch.has_value()) {
             // Announce all transactions we have.
             txs_to_announce = peer_state.GetAllTransactions(/*from_snapshot=*/false);
-            // Update local reconciliation state for the peer.
-            peer_state.Clear();
-
-            result = false;
             LogDebug(BCLog::TXRECONCILIATION, "Reconciliation we initiated with peer=%d terminated due to empty sketch. " /* Continued */
                                               "Announcing all %i transactions from the local set.\n", peer_id, txs_to_announce.size());
         } else {
@@ -250,143 +213,24 @@ private:
             size_t max_elements = minisketch_compute_max_elements(RECON_FIELD_SIZE, remote_sketch_capacity, RECON_FALSE_POSITIVE_COEF);
             std::vector<uint64_t> differences(max_elements);
             if (local_sketch.value().Merge(remote_sketch.value()).Decode(differences)) {
-                // Initial reconciliation step succeeded.
                 // Identify locally/remotely missing transactions.
-                std::tie(txs_to_request, txs_to_announce) = peer_state.GetRelevantIDsFromShortIDs(differences, /*from_snapshot=*/false);
-                // Update local reconciliation state for the peer.
-                peer_state.Clear();
-
+                std::tie(txs_to_request, txs_to_announce) = peer_state.GetRelevantIDsFromShortIDs(differences);
                 result = true;
-                LogDebug(BCLog::TXRECONCILIATION, "Reconciliation we initiated with peer=%d has succeeded at initial step, request %i txs, announce %i txs.\n",
+                LogDebug(BCLog::TXRECONCILIATION, "Reconciliation we initiated with peer=%d has succeeded, request %i txs, announce %i txs.\n",
                     peer_id, txs_to_request.size(), txs_to_announce.size());
             } else {
-                // Initial reconciliation step failed.
-                // Update local reconciliation state for the peer.
-                peer_state.PrepareForExtensionResponse(skdata);
-                peer_state.m_phase = ReconciliationPhase::EXT_REQUESTED;
-
-                result = std::nullopt;
-                LogDebug(BCLog::TXRECONCILIATION, "Reconciliation we initiated with peer=%d has failed at initial step, request sketch extension.\n", peer_id);
+                // The difference was larger than the sketch could decode. Announce all transactions
+                // we have; once we report the failure, the peer announces all of theirs too.
+                txs_to_announce = peer_state.GetAllTransactions(/*from_snapshot=*/false);
+                LogDebug(BCLog::TXRECONCILIATION, "Reconciliation we initiated with peer=%d has failed, announcing all %i transactions from the local set.\n",
+                    peer_id, txs_to_announce.size());
             }
         }
-
-        return HandleSketchResult{txs_to_request, txs_to_announce, result};
-    }
-
-    std::variant<HandleSketchResult, ReconciliationError> HandleSketchExtension(TxReconciliationState& peer_state, const NodeId peer_id, const std::vector<uint8_t>& skdata)
-    {
-        Assume(peer_state.m_we_initiate);
-        Assume(peer_state.m_phase == ReconciliationPhase::EXT_REQUESTED);
-
-        // The serialized extension size needs to be a multiple of the sketch element size, otherwise we received a malformed extension.
-        size_t extended_sketch_size = peer_state.m_remote_sketch_snapshot.size() + skdata.size();
-        if (extended_sketch_size % BYTES_PER_SKETCH_CAPACITY != 0) return ReconciliationError::PROTOCOL_VIOLATION;
-
-        // We allow the peer to send an extension for any capacity, not just original capacity * 2,
-        // but it should be within the limits. The limits are MAX_SKETCH_CAPACITY * 2, so that
-        // they can extend even the largest (originally) sketch.
-        // TODO: benchmarks show decode is quadratic in capacity (~12s at MAX_SKETCH_CAPACITY * 2),
-        // while a conformant peer never needs more than ~MAX_RECONSET_SIZE * 2. Consider lowering it.
-        auto extended_capacity = uint32_t(extended_sketch_size / BYTES_PER_SKETCH_CAPACITY);
-        if (extended_capacity > MAX_SKETCH_CAPACITY * 2) return ReconciliationError::PROTOCOL_VIOLATION;
-
-        auto working_skdata = std::vector<uint8_t>(skdata);
-        // A sketch extension is missing the lower elements (to be a valid extended sketch),
-        // which we stored on our end when receiving the initial sketch.
-        // Reconstruct the extended sketch
-        working_skdata.insert(working_skdata.begin(),
-            peer_state.m_remote_sketch_snapshot.begin(),
-            peer_state.m_remote_sketch_snapshot.end());
-
-        Minisketch local_sketch = peer_state.ComputeExtendedSketch(extended_capacity);
-        Assume(local_sketch);
-        Minisketch remote_sketch = node::MakeMinisketch32(extended_capacity).Deserialize(working_skdata);
-
-        // Attempt to decode the set difference
-        size_t max_elements = minisketch_compute_max_elements(RECON_FIELD_SIZE, extended_capacity, RECON_FALSE_POSITIVE_COEF);
-        std::vector<uint64_t> differences(max_elements);
-
-        std::vector<uint32_t> txs_to_request;
-        std::vector<Wtxid> txs_to_announce;
-        std::optional<bool> result;
-        if (local_sketch.Merge(remote_sketch).Decode(differences)) {
-            // Extension step succeeded.
-            result = true;
-
-            // Identify locally/remotely missing transactions.
-            std::tie(txs_to_request, txs_to_announce) = peer_state.GetRelevantIDsFromShortIDs(differences, /*from_snapshot=*/true);
-            LogDebug(BCLog::TXRECONCILIATION, "Reconciliation we initiated with peer=%d has succeeded at extension step, request %i txs, announce %i txs.\n",
-                peer_id, txs_to_request.size(), txs_to_announce.size());
-        } else {
-            // Reconciliation over extended sketch failed.
-            result = false;
-
-            // Announce all local transactions from the reconciliation set.
-            // The peer will be announcing all their local transactions to us too, since we will report a failure in reconciliation.
-            txs_to_announce = peer_state.GetAllTransactions(/*from_snapshot=*/true);
-            LogDebug(BCLog::TXRECONCILIATION, "Reconciliation we initiated with peer=%d has failed at extension step, request all txs, announce %i txs.\n",
-                peer_id, txs_to_announce.size());
-        }
-
-        // Filter out transactions received from the peer while reconciling.
-        std::erase_if(txs_to_announce, [&peer_state](const auto& x) {
-            return peer_state.m_announced_while_reconciling.contains(x);
-        });
 
         // Update local reconciliation state for the peer.
         peer_state.Clear();
 
         return HandleSketchResult{txs_to_request, txs_to_announce, result};
-    }
-
-    void RespondToInitialRequest(TxReconciliationState& peer_state, const NodeId peer_id, std::vector<uint8_t>& skdata) const
-    {
-        Assume(!peer_state.m_we_initiate);
-        Assume(peer_state.m_phase == ReconciliationPhase::INIT_REQUESTED);
-        // Compute a sketch over the local reconciliation set.
-        uint32_t sketch_capacity = 0;
-
-        // We send an empty vector at initial request in the following 2 cases because
-        // reconciliation can't help:
-        // - if we have nothing on our side
-        // - if they have nothing on their side
-        // Then, they will terminate reconciliation early and force flooding-style announcement.
-        if (peer_state.m_remote_set_size > 0 && !peer_state.m_local_set.empty()) {
-            sketch_capacity = peer_state.EstimateSketchCapacity(peer_state.m_local_set.size());
-            // EstimateSketchCapacity estimated difference starts at 1.
-            Assume(sketch_capacity > 0);
-            skdata = peer_state.ComputeBaseSketch(sketch_capacity).Serialize();
-        }
-
-        peer_state.m_phase = ReconciliationPhase::INIT_RESPONDED;
-        peer_state.PrepareForExtensionRequest(sketch_capacity);
-
-        LogDebug(BCLog::TXRECONCILIATION, "Responding with a sketch to reconciliation initiated by peer=%d: sending sketch of capacity=%i.\n",
-            peer_id, sketch_capacity);
-    }
-
-    void RespondToExtensionRequest(TxReconciliationState& peer_state, NodeId peer_id, std::vector<uint8_t>& skdata) const
-    {
-        Assume(!peer_state.m_we_initiate);
-        Assume(peer_state.m_phase == ReconciliationPhase::EXT_REQUESTED);
-        Assume(peer_state.m_capacity_snapshot > 0);
-        // Update local reconciliation state for the peer.
-        peer_state.m_phase = ReconciliationPhase::EXT_RESPONDED;
-
-        // Local extension sketch can be null only if initial sketch or initial capacity was 0,
-        // in which case we would have terminated reconciliation already.
-        uint32_t extended_capacity = peer_state.m_capacity_snapshot * 2;
-        Minisketch sketch = peer_state.ComputeExtendedSketch(extended_capacity);
-        Assume(sketch);
-        skdata = sketch.Serialize();
-
-        // For the sketch extension, send only the higher sketch elements.
-        size_t lower_bytes_to_drop = extended_capacity / 2 * BYTES_PER_SKETCH_CAPACITY;
-        // Extended sketch is twice the size of the initial sketch (which is m_capacity_snapshot).
-        Assume(lower_bytes_to_drop <= skdata.size());
-        skdata.erase(skdata.begin(), skdata.begin() + lower_bytes_to_drop);
-
-        LogDebug(BCLog::TXRECONCILIATION, "Responding with a sketch extension to reconciliation initiated by peer=%d.\n", peer_id);
     }
 
 public:
@@ -581,8 +425,8 @@ public:
                     peer_state->m_short_id_mapping.erase(peer_state->ComputeShortID(wtxid));
                     ++removed;
                 }
-                // The snapshot is left in place so that a sketch extension still covers the same
-                // elements as the sketch we already sent. Flagging it keeps it out of the announcement.
+                // The snapshot is left in place so that it keeps matching the sketch we already
+                // sent. Flagging it keeps it out of the announcement.
                 if (peer_state->m_local_set_snapshot.contains(wtxid)) {
                     peer_state->m_announced_while_reconciling.insert(wtxid);
                 }
@@ -662,16 +506,33 @@ public:
         if (!peer_state) return false;
         if (peer_state->m_we_initiate) return false;
 
-        ReconciliationPhase incoming_phase = peer_state->m_phase;
-        if (incoming_phase == ReconciliationPhase::INIT_REQUESTED) {
-            RespondToInitialRequest(*peer_state, peer_id, skdata);
-            return true;
-        } else if (incoming_phase == ReconciliationPhase::EXT_REQUESTED) {
-            RespondToExtensionRequest(*peer_state, peer_id, skdata);
-            return true;
-        } else {
+        // Return if there is nothing to respond to
+        if (peer_state->m_phase != ReconciliationPhase::INIT_REQUESTED) {
             return false;
         }
+
+        // Compute a sketch over the local reconciliation set.
+        uint32_t sketch_capacity = 0;
+
+        // We send an empty vector at initial request in the following 2 cases because
+        // reconciliation can't help:
+        // - if we have nothing on our side
+        // - if they have nothing on their side
+        // Then, they will terminate reconciliation early and force flooding-style announcement.
+        if (peer_state->m_remote_set_size > 0 && peer_state->m_local_set.size() > 0) {
+            sketch_capacity = peer_state->EstimateSketchCapacity(peer_state->m_local_set.size());
+            // EstimateSketchCapacity estimated difference starts at 1.
+            Assume(sketch_capacity > 0);
+            skdata = peer_state->ComputeSketch(sketch_capacity).Serialize();
+        }
+
+        peer_state->m_phase = ReconciliationPhase::INIT_RESPONDED;
+        peer_state->SnapshotLocalSet(sketch_capacity);
+
+        LogDebug(BCLog::TXRECONCILIATION, "Responding with a sketch to reconciliation initiated by peer=%d: sending sketch of capacity=%i.\n",
+            peer_id, sketch_capacity);
+
+        return true;
     }
 
     std::variant<HandleSketchResult, ReconciliationError> HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex)
@@ -687,32 +548,10 @@ public:
         ReconciliationPhase cur_phase = peer_state->m_phase;
         if (cur_phase == ReconciliationPhase::INIT_REQUESTED) {
             return HandleInitialSketch(*peer_state, peer_id, skdata);
-        } else if (cur_phase == ReconciliationPhase::EXT_REQUESTED) {
-            return HandleSketchExtension(*peer_state, peer_id, skdata);
         } else {
             LogDebug(BCLog::TXRECONCILIATION, "Received sketch from peer=%d in wrong reconciliation phase=%i.\n", peer_id, static_cast<int>(cur_phase));
             return ReconciliationError::WRONG_PHASE;
         }
-    }
-
-    std::optional<ReconciliationError> HandleExtensionRequest(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex)
-    {
-        AssertLockNotHeld(m_txreconciliation_mutex);
-        LOCK(m_txreconciliation_mutex);
-
-        auto peer_state = GetRegisteredPeerState(peer_id);
-        if (!peer_state) return ReconciliationError::NOT_FOUND;
-        if (peer_state->m_we_initiate) return ReconciliationError::WRONG_ROLE;
-        if (peer_state->m_phase != ReconciliationPhase::INIT_RESPONDED) return ReconciliationError::WRONG_PHASE;
-        if (peer_state->m_capacity_snapshot == 0) {
-            // In this case, the peer is supposed to terminate the reconciliation and not request extension.
-            LogDebug(BCLog::TXRECONCILIATION, "Peer=%d violated the protocol by requesting an extension even though we initially provided an empty sketch.\n", peer_id);
-            return ReconciliationError::PROTOCOL_VIOLATION;
-        }
-
-        peer_state->m_phase = ReconciliationPhase::EXT_REQUESTED;
-        LogDebug(BCLog::TXRECONCILIATION, "Received reconciliation extension request from peer=%d.\n", peer_id);
-        return std::nullopt;
     }
 
     std::variant<std::vector<Wtxid>, ReconciliationError> HandleReconcilDiff(NodeId peer_id, bool recon_result, const std::vector<uint32_t>& remote_missing_short_ids)
@@ -726,8 +565,7 @@ public:
         if (peer_state->m_we_initiate) return ReconciliationError::WRONG_ROLE;
 
         // Check that reconciliation is in the right phase.
-        if (peer_state->m_phase != ReconciliationPhase::INIT_RESPONDED &&
-            peer_state->m_phase != ReconciliationPhase::EXT_RESPONDED) return ReconciliationError::WRONG_PHASE;
+        if (peer_state->m_phase != ReconciliationPhase::INIT_RESPONDED) return ReconciliationError::WRONG_PHASE;
 
         if (recon_result && peer_state->m_capacity_snapshot == 0) {
             // In this case, the peer is supposed to terminate the reconciliation with a failure.
@@ -739,26 +577,21 @@ public:
         // successful decode yields at most as many elements as that sketch had capacity for. We
         // can bound the number of short ids requested by the peer based on the capacity we used
         // for the sketch we sent it.
-        const size_t sketched_capacity{peer_state->m_phase == ReconciliationPhase::EXT_RESPONDED ?
-                                           2 * size_t{peer_state->m_capacity_snapshot} :
-                                           size_t{peer_state->m_capacity_snapshot}};
-        if (remote_missing_short_ids.size() > sketched_capacity) {
+        if (remote_missing_short_ids.size() > peer_state->m_capacity_snapshot) {
             LogDebug(BCLog::TXRECONCILIATION, "Peer=%d violated the protocol by requesting %i short ids, more than the %i our sketch could have yielded.\n",
-                peer_id, remote_missing_short_ids.size(), sketched_capacity);
+                peer_id, remote_missing_short_ids.size(), peer_state->m_capacity_snapshot);
             return ReconciliationError::PROTOCOL_VIOLATION;
         }
 
-        // Note that now matter at which phase this happened, transactions must have been stored in
-        // the snapshot, so we should operate over the snapshot here.
-
+        // The transactions we sketched for the peer are stored in the snapshot, so we operate over
+        // it here.
         std::vector<Wtxid> remote_missing;
         // Identify missing transactions based on the reconciliation result sent by the peer.
         if (recon_result) {
             remote_missing = peer_state->GetWtxidsFromShortIDs(remote_missing_short_ids);
         } else {
-            // Usually, reconciliation fails only after extension, but it also may fail at the initial
-            // phase if one of the sides have no transactions locally. In either case, the transactions
-            // we have for the peer are stored in the snapshot.
+            // Reconciliation fails if the peer couldn't decode our sketch, or if either side had no
+            // transactions. Either way, announce everything we sketched.
             remote_missing = peer_state->GetAllTransactions(/*from_snapshot=*/true);
         }
 
@@ -850,11 +683,6 @@ bool TxReconciliationTracker::ShouldRespondToReconciliationRequest(NodeId peer_i
 std::variant<HandleSketchResult, ReconciliationError> TxReconciliationTracker::HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata)
 {
     return m_impl->HandleSketch(peer_id, skdata);
-}
-
-std::optional<ReconciliationError> TxReconciliationTracker::HandleExtensionRequest(NodeId peer_id)
-{
-    return m_impl->HandleExtensionRequest(peer_id);
 }
 
 std::variant<std::vector<Wtxid>, ReconciliationError> TxReconciliationTracker::HandleReconcilDiff(NodeId peer_id, bool recon_result, const std::vector<uint32_t>& remote_missing_short_ids)

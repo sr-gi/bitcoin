@@ -277,7 +277,7 @@ inline constexpr const char* REQTXRCNCL{"reqtxrcncl"};
 /**
  * Contains a sketch of the local reconciliation set,
  * used to efficiently reconcile transactions.
- * Peer should respond with "reconcildiff" or "reqsketchext" message.
+ * Peer should respond with "reconcildiff" message.
  */
 inline constexpr const char* SKETCH{"sketch"};
 /**
@@ -286,7 +286,8 @@ inline constexpr const char* SKETCH{"sketch"};
  */
 inline constexpr const char* RECONCILDIFF{"reconcildiff"};
 /**
- * Requests a sketch extension for ongoing reconciliation.
+ * Requests a sketch extension for ongoing reconciliation. Defined by BIP-330, but not supported:
+ * peers sending it are disconnected.
  */
 inline constexpr const char* REQSKETCHEXT{"reqsketchext"};
 }; // namespace NetMsgType

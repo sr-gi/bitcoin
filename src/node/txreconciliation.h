@@ -43,8 +43,6 @@ enum class ReconciliationPhase
     NONE,
     INIT_REQUESTED,
     INIT_RESPONDED,
-    EXT_REQUESTED,
-    EXT_RESPONDED
 };
 
 /**
@@ -91,11 +89,14 @@ public:
     std::map<uint32_t, Wtxid> m_short_id_mapping;
 
     /**
-     * A reconciliation round may involve an extension, which is an extra exchange of messages.
-     * Since it may happen after a delay (at least network latency), new transactions may come
-     * during that time. To avoid mixing old and new transactions, those which are subject for
-     * extension of a current reconciliation round are moved to a reconciliation set snapshot
-     * after an initial (non-extended) sketch is sent.
+     * The following fields are specific to only reconciliations initiated by the peer.
+     */
+
+    /**
+     * Once we send a sketch, the peer finalizes the round after a delay (at least network
+     * latency), and new transactions may come during that time. To avoid mixing old and new
+     * transactions, the sketched ones are moved to a reconciliation set snapshot when the sketch
+     * is sent, and the peer's finalization is resolved against it.
      * New transactions are kept in the regular reconciliation set.
      */
     std::unordered_set<Wtxid, SaltedWtxidHasher> m_local_set_snapshot;
@@ -104,29 +105,18 @@ public:
     std::map<uint32_t, Wtxid> m_short_id_mapping_snapshot;
 
     /**
-     * A reconciliation round may involve an extension, in which case we should remember
-     * a capacity of the sketch sent out initially, so that a sketch extension is of the same size.
+     * Capacity of the sketch we sent, which bounds how many transactions the peer can ask for when
+     * finalizing the round (0 if we sent an empty sketch).
      */
     uint16_t m_capacity_snapshot{0};
 
     /**
      * A peer could announce a transaction to us during reconciliation and after we snapshotted
-     * the initial set. We can't remove this new transaction from the snapshot, because
-     * then we won't be able to compute a valid extension (for the sketch already transmitted).
-     * Instead, we just remember those transactions, and filter them out when we announce
-     * data from the snapshot.
+     * the sketched set. We don't remove it from the snapshot, so the snapshot keeps matching
+     * the sketch we sent. Instead, we just remember those transactions, and filter them out when
+     * we announce data from the snapshot.
      */
     std::set<Wtxid> m_announced_while_reconciling;
-
-    /**
-     * In a reconciliation round initiated by us, if we asked for an extension, we want to store
-     * the sketch computed/transmitted in the initial step, so that we can use it when sketch extension arrives.
-     */
-    std::vector<uint8_t> m_remote_sketch_snapshot;
-
-    /**
-     * The following fields are specific to only reconciliations initiated by the peer.
-     */
 
     /**
      * The value transmitted from the peer with a reconciliation requests is stored here until
@@ -164,42 +154,18 @@ public:
      * Reconciliation involves computing a space-efficient representation of transaction identifiers (a sketch).
      * A sketch has a capacity meaning it allows reconciling at most a certain number of elements (see BIP-330).
      */
-    Minisketch ComputeBaseSketch(uint32_t capacity);
+    Minisketch ComputeSketch(uint32_t capacity);
 
     /**
-     * When our peer tells us that our sketch was insufficient to reconcile transactions because
-     * of the low capacity, we compute an extended sketch with the double capacity, and then send
-     * only missing part to that peer.
+     * Once we sent a sketch as the responder, move the sketched set (m_local_set and
+     * m_short_id_mapping) to the snapshot and clear it, remembering the capacity used. The peer's
+     * finalization is resolved against the snapshot, while transactions arriving in the meantime
+     * go to the cleared set, to be reconciled next time.
      */
-    Minisketch ComputeExtendedSketch(uint32_t extended_capacity) const;
+    void SnapshotLocalSet(uint16_t sketch_capacity);
 
-    /**
-     * Creates a snapshot of the peer local set (m_local_set and m_short_id_mapping) and clears
-     * it. This is useful for both sides of the reconciliation when preparing for an extension
-     * (request or response) so the current data can be persisted, and any additional data that
-     * enters the sets is not lost after the current reconciliation flow is concluded.
-     */
-    void SnapshotLocalSet();
-
-    /** Clears the peer's reconciliation state based on the initiator and during what phase this was called. */
+    /** Clears the peer's reconciliation state once a round is over. */
     void Clear();
-
-    /**
-     * Be ready to respond to a extension request, to compute the extended sketch over
-     * the same initial set (without transactions received during the reconciliation).
-     * Allow to store new transactions separately in the original set.
-     */
-    void PrepareForExtensionRequest(uint16_t sketch_capacity);
-
-    /**
-     * To be efficient in transmitting extended sketch, we store a snapshot of the sketch
-     * received in the initial reconciliation step, so that only the necessary extension data
-     * has to be transmitted.
-     * We also store a snapshot of our local reconciliation set, to better keep track of
-     * transactions arriving during this reconciliation (they will be added to the cleared
-     * original reconciliation set, to be reconciled next time).
-     */
-    void PrepareForExtensionResponse(const std::vector<uint8_t>& remote_sketch);
 
     /**
      * Get all the transactions we have stored for this peer, either from the local set
@@ -212,7 +178,7 @@ public:
      * we want to find which transactions are missing on our and on their side.
      * For those missing on our side, we may only find short IDs.
      */
-    std::pair<std::vector<uint32_t>, std::vector<Wtxid>> GetRelevantIDsFromShortIDs(const std::vector<uint64_t>& diff, bool from_snapshot) const;
+    std::pair<std::vector<uint32_t>, std::vector<Wtxid>> GetRelevantIDsFromShortIDs(const std::vector<uint64_t>& diff) const;
 
     /**
      * After a reconciliation round passed, transactions missing by our peer are known by short ID.
@@ -237,7 +203,6 @@ private:
         m_local_set_snapshot.clear();
         m_short_id_mapping_snapshot.clear();
         m_announced_while_reconciling.clear();
-        m_remote_sketch_snapshot.clear();
         m_capacity_snapshot = 0;
     }
 };

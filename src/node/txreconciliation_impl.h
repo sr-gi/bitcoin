@@ -22,12 +22,6 @@ inline constexpr uint32_t TXRECONCILIATION_VERSION{1};
 inline constexpr unsigned int BYTES_PER_SKETCH_CAPACITY = RECON_FIELD_SIZE / 8;
 
 /**
- * Limit sketch capacity to avoid DoS. This applies only to the original sketches,
- * and implies that extended sketches could be at most twice the size.
- */
-inline constexpr uint32_t MAX_SKETCH_CAPACITY = 2 << 12;
-
-/**
  * It is possible that if sketch encodes more elements than the capacity, or
  * if it is constructed of random bytes, sketch decoding may "succeed",
  * but the result will be nonsense (false-positive decoding).
@@ -41,6 +35,14 @@ static_assert(RECON_FALSE_POSITIVE_COEF <= 256, "Reducing reconciliation false p
  * reconciliation sets and short ids mappings, and CPU used for sketch computation.
  */
 inline constexpr size_t MAX_RECONSET_SIZE = 3000;
+
+/**
+ * Largest sketch capacity we work with. EstimateSketchCapacity can't exceed it, since both set
+ * sizes are capped at MAX_RECONSET_SIZE and the estimate adds 1. Decoding cost is quadratic in the
+ * capacity, which the sending peer chooses, so received sketches are truncated to this capacity
+ * rather than decoded at whatever size they arrive (BIP-330 sets no limit).
+ */
+inline constexpr uint32_t MAX_SKETCH_CAPACITY = MAX_RECONSET_SIZE + 1;
 
 /**
  * Interval between initiating reconciliations with peers.
@@ -82,9 +84,9 @@ class HandleSketchResult
     public:
         std::vector<uint32_t> m_txs_to_request;
         std::vector<Wtxid> m_txs_to_announce;
-        std::optional<bool> m_succeeded;
+        bool m_succeeded;
 
-        explicit HandleSketchResult(const std::vector<uint32_t>& txs_to_request, const std::vector<Wtxid>& txs_to_announce, std::optional<bool> succeeded): m_txs_to_request(txs_to_request), m_txs_to_announce(txs_to_announce), m_succeeded(succeeded) {};
+        explicit HandleSketchResult(const std::vector<uint32_t>& txs_to_request, const std::vector<Wtxid>& txs_to_announce, bool succeeded): m_txs_to_request(txs_to_request), m_txs_to_announce(txs_to_announce), m_succeeded(succeeded) {};
 };
 
 using ReconCoefficients = std::pair<uint16_t, uint16_t>;
@@ -100,10 +102,9 @@ using ReconCoefficients = std::pair<uint16_t, uint16_t>;
  * 3.  Once the initiator received a sketch from the peer, the initiator computes a local sketch,
  *     and combines the two sketches to attempt finding the difference in *sets*.
  * 4.  If the difference was not larger than estimated, see SUCCESS below.
- * 5.  If the difference was larger than estimated, initial txreconciliation fails. The initiator
- *     requests a larger sketch via an extension round (allowed only once).
- *      - If extension succeeds (a larger sketch is sufficient), see SUCCESS below.
- *      - If extension fails (a larger sketch is insufficient), see FAILURE below.
+ * 5.  If the difference was larger than estimated, see FAILURE below. Unlike BIP-330, there is no
+ *     extension round: reconciliation is a fallback to fanout, so a failure falls back to
+ *     announcing everything.
  *
  * SUCCESS. The initiator knows the full symmetrical difference and can request what the initiator
  *          is missing and announces to the peer what the peer is missing.
@@ -112,9 +113,8 @@ using ReconCoefficients = std::pair<uint16_t, uint16_t>;
  *          the corresponding set. Once the peer received the failure notification, the peer
  *          announces all transactions from their set.
 
- * This is a modification of the Erlay protocol (https://arxiv.org/abs/1905.10518) with two
- * changes (sketch extensions instead of bisections, and an extra INV exchange round), both
- * are motivated in BIP-330.
+ * This is a modification of the Erlay protocol (https://arxiv.org/abs/1905.10518) with an extra
+ * INV exchange round (motivated in BIP-330), and with no bisection or sketch extension.
  */
 class TxReconciliationTracker {
     const util::NotNullUniquePtr<TxReconciliationTrackerImpl> m_impl;
@@ -185,7 +185,7 @@ public:
     /**
      * Remove transactions from every peer's reconciliation set, for example once they have left our
      * mempool and can no longer be served. Snapshots of an in-flight round are left untouched, so
-     * a sketch extension still describes the same elements as the sketch already sent.
+     * they keep matching the sketch already sent.
      */
     void RemoveFromSets(const std::vector<Wtxid>& wtxids);
 
@@ -216,7 +216,7 @@ public:
      * Step 3. Process a response to our reconciliation request.
      * Returns an error if the peer seems to violate the protocol.
      * Returns a structure containing data to request and announce, and a flag signaling
-     * whether reconciliation succeeded, failed, or we need to request an extension.
+     * whether reconciliation succeeded or failed.
      */
     std::variant<HandleSketchResult, ReconciliationError> HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata);
 
@@ -228,14 +228,6 @@ public:
      * Return an error if the peer seems to violate the protocol.
      */
     std::variant<std::vector<Wtxid>, ReconciliationError> HandleReconcilDiff(NodeId peer_id, bool recon_result, const std::vector<uint32_t>& remote_missing_short_ids);
-
-    /**
-     * Step 5. Peer requesting extension after reconciliation they initiated failed on their side:
-     * the sketch we sent to them was not sufficient to find the difference.
-     * No privacy leak can happen here because sketch extension is constructed over the snapshot.
-     * If peer violates the protocol, return an error so we can disconnect.
-     */
-    std::optional<ReconciliationError> HandleExtensionRequest(NodeId peer_id);
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_IMPL_H
