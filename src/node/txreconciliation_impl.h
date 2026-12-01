@@ -72,6 +72,9 @@ inline constexpr size_t MAX_RECONSET_SIZE = 2000;
  * plus 1. With a q of at most 1 that difference cannot exceed the larger of the two sets, and no
  * set holds more than MAX_RECONSET_SIZE transactions. So the cap only takes effect if the peer
  * sends a q above 1, which would mean near-disjoint sets: reconciliation is not designed for that.
+ * Decoding cost is quadratic in the capacity, which the sending peer chooses, so received sketches
+ * are truncated to this capacity rather than decoded at whatever size they arrive (BIP-330 sets
+ * no limit).
  */
 inline constexpr uint32_t MAX_SKETCH_CAPACITY = MAX_RECONSET_SIZE + 1;
 
@@ -169,6 +172,11 @@ public:
     Minisketch ComputeSketch(uint32_t capacity) const;
 
     /**
+     * Get all the transactions we have stored for this peer.
+     */
+    std::vector<Wtxid> GetAllTransactions() const;
+
+    /**
      * When during reconciliation we find a set difference successfully (by combining sketches),
      * we want to find which transactions are missing on our and on their side.
      * For those missing on our side, we may only find short IDs.
@@ -232,6 +240,8 @@ public:
     util::Expected<void, ReconciliationError> HandleReconciliationRequest(NodeId peer_id, uint16_t peer_recon_set_size, uint16_t peer_q) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     std::optional<std::vector<uint8_t>> RespondToReconciliationRequest(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+    util::Expected<HandleSketchResult, ReconciliationError> HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
 private:
     TxReconciliationState* GetRegisteredPeerState(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(m_txreconciliation_mutex);
