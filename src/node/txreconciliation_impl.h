@@ -73,7 +73,9 @@ inline constexpr size_t MAX_RECONSET_SIZE = 2000;
 /**
  * Largest sketch capacity we work with. EstimateSketchCapacity is capped at it, which only takes
  * effect if the peer sends a q above 1: both set sizes are capped at MAX_RECONSET_SIZE and the
- * estimate adds 1.
+ * estimate adds 1. Decoding cost is quadratic in the capacity, which the sending peer chooses, so
+ * received sketches are truncated to this capacity rather than decoded at whatever size they
+ * arrive (BIP-330 sets no limit).
  */
 inline constexpr uint32_t MAX_SKETCH_CAPACITY = MAX_RECONSET_SIZE + 1;
 
@@ -181,6 +183,11 @@ public:
     Minisketch ComputeSketch(uint32_t capacity);
 
     /**
+     * Get all the transactions we have stored for this peer.
+     */
+    std::vector<Wtxid> GetAllTransactions() const;
+
+    /**
      * When during reconciliation we find a set difference successfully (by combining sketches),
      * we want to find which transactions are missing on our and on their side.
      * For those missing on our side, we may only find short IDs.
@@ -243,6 +250,8 @@ public:
 
     bool ShouldRespondToReconciliationRequest(NodeId peer_id, std::vector<uint8_t>& skdata) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
+    std::variant<HandleSketchResult, ReconciliationError> HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
 private:
     TxReconciliationState* GetRegisteredPeerState(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(m_txreconciliation_mutex);
 
@@ -252,6 +261,8 @@ private:
      * once every RECON_REQUEST_INTERVAL.
      */
     void ScheduleNextReconRequest(std::chrono::microseconds now) EXCLUSIVE_LOCKS_REQUIRED(m_txreconciliation_mutex);
+
+    std::variant<HandleSketchResult, ReconciliationError> HandleInitialSketch(TxReconciliationState& peer_state, NodeId peer_id, const std::vector<uint8_t>& skdata) const;
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_IMPL_H

@@ -832,7 +832,7 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(tx_relay.m_tx_inventory_mutex, !tx_relay.m_bloom_filter_mutex);
 
     /** Immediately announce transactions to a given peer via INV message(s). Used to send transaction after reconciliation */
-    [[maybe_unused]] void AnnounceReconciliationTxs(std::vector<Wtxid> remote_missing_wtxids, CNode& node, Peer& peer);
+    void AnnounceReconciliationTxs(std::vector<Wtxid> remote_missing_wtxids, CNode& node, Peer& peer);
 
     /** Send a version message to a peer */
     void PushNodeVersion(CNode& pnode, const Peer& peer);
@@ -5440,7 +5440,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
     // Disconnect peers sending reconciliation messages if we don't have reconciliation enabled.
     // Peers that never registered are caught by the handlers below (NOT_FOUND).
-    if (!m_txreconciliation && msg_type == NetMsgType::REQTXRCNCL) {
+    if (!m_txreconciliation && (msg_type == NetMsgType::REQTXRCNCL || msg_type == NetMsgType::SKETCH)) {
         LogDebug(BCLog::NET, "%s received, but we don't have reconciliation enabled, %s", msg_type, pfrom.DisconnectMsg());
         pfrom.fDisconnect = true;
         return;
@@ -5467,6 +5467,40 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                 break; // Not returned by HandleReconciliationRequest
             }
             pfrom.fDisconnect = true;
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::SKETCH) {
+        std::vector<uint8_t> skdata;
+        vRecv >> skdata;
+
+        auto result = m_txreconciliation->HandleSketch(pfrom.GetId(), skdata);
+        if (auto handle_sketch_result = std::get_if<node::HandleSketchResult>(&result)) {
+            MakeAndPushMessage(pfrom, NetMsgType::RECONCILDIFF, handle_sketch_result->m_succeeded, handle_sketch_result->m_txs_to_request);
+            AnnounceReconciliationTxs(handle_sketch_result->m_txs_to_announce, pfrom, peer);
+        } else {
+            // Disconnect peers that send reconciliation sketch violating the protocol.
+            switch (std::get<node::ReconciliationError>(result)) {
+            case node::ReconciliationError::NOT_FOUND:
+                LogDebug(BCLog::NET, "Peer is sending a sketch but never registered, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_PHASE:
+                LogDebug(BCLog::NET, "Peer is sending a sketch out of order, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_ROLE:
+                LogDebug(BCLog::NET, "Peer is sending a sketch but we are the responder, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::PROTOCOL_VIOLATION:
+                LogDebug(BCLog::NET, "Peer is sending a malformed sketch, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::ALREADY_REGISTERED:
+            case node::ReconciliationError::FULL_RECON_SET:
+            case node::ReconciliationError::SHORTID_COLLISION:
+                break; // Not returned by HandleSketch
+            }
+            pfrom.fDisconnect = true;
+            return;
         }
         return;
     }
