@@ -4,6 +4,7 @@
 
 #include <net.h>
 #include <net_processing.h>
+#include <node/minisketchwrapper.h>
 #include <node/txreconciliation.h>
 #include <node/txreconciliation_impl.h>
 #include <protocol.h>
@@ -18,6 +19,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -78,6 +80,13 @@ const uint16_t Q_FORMATTED{static_cast<uint16_t>(std::ceil(Q * Q_PRECISION))};
 // A pair of wtxids whose short ids collide when the salts are 1 and 2
 const Wtxid COLLIDING_WTXID{Wtxid::FromUint256(uint256("fdfb332e93ecd3b28835f51f9d999278dba2c10fb45611229a17136a00a4d3c9"))};
 const Wtxid COLLIDING_WTXID_2{Wtxid::FromUint256(uint256("8f16f117d30b68c6fcdd1ee033d2b4f8aba719088e5aff78c8f9536aeb1388b4"))};
+
+// A reconciliation state to compute the short ids of a peer registered with the given salts
+TxReconciliationState StateForSalts(uint64_t local_salt, uint64_t remote_salt)
+{
+    const uint256 full_salt{ComputeSalt(local_salt, remote_salt)};
+    return TxReconciliationState{/*we_initiate=*/false, full_salt.GetUint64(0), full_salt.GetUint64(1)};
+}
 
 // Add n random wtxids to a peer's reconciliation set (skipping short id collisions), and return them
 template <typename Tracker>
@@ -585,6 +594,136 @@ BOOST_AUTO_TEST_CASE(ShouldRespondToReconciliationRequestTest)
     NodeId peer_id3 = 3;
     AddRegisteredPeer(tracker, peer_id3, /*is_peer_inbound=*/false);
     BOOST_REQUIRE(!tracker.ShouldRespondToReconciliationRequest(peer_id3, skdata));
+}
+
+BOOST_AUTO_TEST_CASE(HandleSketchBasicFlowTest)
+{
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    const auto handle_sketch_error = [&] { return tracker.HandleSketch(peer_id0, /*skdata=*/{}).error(); };
+
+    // We cannot handle a sketch from a peer that is not registered, or just pre-registered
+    BOOST_REQUIRE_EQUAL(handle_sketch_error(), ReconciliationError::NOT_FOUND);
+    tracker.PreRegisterPeer(peer_id0);
+    BOOST_REQUIRE_EQUAL(handle_sketch_error(), ReconciliationError::NOT_FOUND);
+
+    // Nor from one we have not requested a reconciliation from
+    BOOST_REQUIRE(tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/false, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+    BOOST_REQUIRE_EQUAL(handle_sketch_error(), ReconciliationError::WRONG_PHASE);
+    BOOST_REQUIRE(tracker.InitiateReconciliationRequest(peer_id0).has_value());
+    BOOST_REQUIRE(tracker.HandleSketch(peer_id0, /*skdata=*/{}).has_value());
+
+    // Handling the sketch completes the round, so a second one is out of place
+    BOOST_REQUIRE_EQUAL(handle_sketch_error(), ReconciliationError::WRONG_PHASE);
+
+    // Inbound peers cannot send us sketches, since they are the initiator
+    tracker.ForgetPeer(peer_id0);
+    AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/true);
+    BOOST_REQUIRE_EQUAL(handle_sketch_error(), ReconciliationError::WRONG_ROLE);
+
+    // We cannot handle a sketch from a forgotten peer
+    tracker.ForgetPeer(peer_id0);
+    BOOST_REQUIRE_EQUAL(handle_sketch_error(), ReconciliationError::NOT_FOUND);
+}
+
+BOOST_AUTO_TEST_CASE(HandleSketchTest)
+{
+    TxReconciliationTrackerImpl tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    FastRandomContext frc{/*fDeterministic=*/true};
+    // Fixed salts, so that we can compute the short ids the tracker uses
+    const uint64_t local_salt{1}, remote_salt{2};
+    const TxReconciliationState state{StateForSalts(local_salt, remote_salt)};
+    AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/false, local_salt, remote_salt);
+
+    // Start a round with n transactions in our set for the peer, which are returned
+    const auto start_round = [&](size_t n) {
+        BOOST_REQUIRE(tracker.InitiateReconciliationRequest(peer_id0).has_value());
+        return AddTxsToReconSet(tracker, peer_id0, n, frc);
+    };
+    const auto random_short_id = [&] { return state.ComputeShortID(Wtxid::FromUint256(frc.rand256())); };
+
+    // If we have no transactions for the peer there is nothing to reconcile. The round fails, so
+    // that the peer announces all of theirs.
+    start_round(0);
+    auto result = tracker.HandleSketch(peer_id0, std::vector<uint8_t>(BYTES_PER_SKETCH_CAPACITY, 0)).value();
+    BOOST_REQUIRE(!result.m_succeeded);
+    BOOST_REQUIRE(result.m_txs_to_announce.empty());
+    BOOST_REQUIRE(result.m_txs_to_request.empty());
+
+    // It also fails if the peer's sketch is empty, in which case we announce all of ours
+    auto our_txs{start_round(10)};
+    result = tracker.HandleSketch(peer_id0, /*skdata=*/{}).value();
+    BOOST_REQUIRE(!result.m_succeeded);
+    BOOST_REQUIRE(std::ranges::is_permutation(result.m_txs_to_announce, our_txs));
+    BOOST_REQUIRE(result.m_txs_to_request.empty());
+
+    // A sketch whose size is not a multiple of the element size is malformed
+    our_txs = start_round(10);
+    BOOST_REQUIRE_EQUAL(tracker.HandleSketch(peer_id0, std::vector<uint8_t>(BYTES_PER_SKETCH_CAPACITY + 1, 0)).error(),
+                        ReconciliationError::PROTOCOL_VIOLATION);
+
+    // Otherwise we decode the difference between the sketch and our set. The peer has half of our
+    // transactions, and as many that we don't have: we announce the rest of ours and request theirs
+    Minisketch sketch{MakeMinisketch32(minisketch_compute_capacity(RECON_FIELD_SIZE, our_txs.size(), RECON_FALSE_POSITIVE_COEF))};
+    std::vector<Wtxid> expected_announcements;
+    std::vector<uint32_t> expected_requests;
+    for (size_t i = 0; i < our_txs.size(); ++i) {
+        if (i % 2 == 0) {
+            sketch.Add(state.ComputeShortID(our_txs[i]));
+        } else {
+            expected_announcements.push_back(our_txs[i]);
+            expected_requests.push_back(random_short_id());
+            sketch.Add(expected_requests.back());
+        }
+    }
+    result = tracker.HandleSketch(peer_id0, sketch.Serialize()).value();
+    BOOST_REQUIRE(result.m_succeeded);
+    BOOST_REQUIRE(std::ranges::is_permutation(result.m_txs_to_announce, expected_announcements));
+    BOOST_REQUIRE(std::ranges::is_permutation(result.m_txs_to_request, expected_requests));
+
+    // If the difference is over the capacity of the sketch, decoding fails and we announce all of ours
+    our_txs = start_round(10);
+    Minisketch small_sketch{MakeMinisketch32(our_txs.size())};
+    for (size_t i = 0; i < our_txs.size(); ++i) small_sketch.Add(random_short_id());
+    result = tracker.HandleSketch(peer_id0, small_sketch.Serialize()).value();
+    BOOST_REQUIRE(!result.m_succeeded);
+    BOOST_REQUIRE(std::ranges::is_permutation(result.m_txs_to_announce, our_txs));
+    BOOST_REQUIRE(result.m_txs_to_request.empty());
+}
+
+// BIP-330 sets no limit on the capacity of a sketch, but the cost of decoding grows with it. We
+// only decode the first MAX_SKETCH_CAPACITY elements, which are a valid sketch over the same set.
+BOOST_AUTO_TEST_CASE(HandleSketchOverMaxCapacityTest)
+{
+    TxReconciliationTrackerImpl tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    FastRandomContext frc{/*fDeterministic=*/true};
+    const uint64_t local_salt{1}, remote_salt{2};
+    const TxReconciliationState state{StateForSalts(local_salt, remote_salt)};
+    AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/false, local_salt, remote_salt);
+
+    // Handle a sketch over the maximum capacity, holding n transactions that we don't have, while
+    // we have one for the peer
+    const auto handle_sketch = [&](size_t n) {
+        BOOST_REQUIRE(tracker.InitiateReconciliationRequest(peer_id0).has_value());
+        const auto our_txs{AddTxsToReconSet(tracker, peer_id0, 1, frc)};
+        Minisketch sketch{MakeMinisketch32(MAX_SKETCH_CAPACITY + 100)};
+        for (size_t i = 0; i < n; ++i) sketch.Add(state.ComputeShortID(Wtxid::FromUint256(frc.rand256())));
+        const auto result{tracker.HandleSketch(peer_id0, sketch.Serialize()).value()};
+        BOOST_REQUIRE(result.m_txs_to_announce == our_txs);
+        return result;
+    };
+
+    // A difference that fits in MAX_SKETCH_CAPACITY is decoded
+    auto result{handle_sketch(1)};
+    BOOST_REQUIRE(result.m_succeeded);
+    BOOST_REQUIRE_EQUAL(result.m_txs_to_request.size(), 1U);
+
+    // One that only fits in the capacity of the sketch we received is not, so the round fails
+    result = handle_sketch(MAX_SKETCH_CAPACITY + 50);
+    BOOST_REQUIRE(!result.m_succeeded);
+    BOOST_REQUIRE(result.m_txs_to_request.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

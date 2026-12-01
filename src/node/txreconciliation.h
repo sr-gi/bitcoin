@@ -50,6 +50,12 @@ public:
     explicit AddToSetError(ReconciliationError reason, Wtxid collision) : m_reason(reason), m_collision(std::optional(collision)) {}
 };
 
+struct HandleSketchResult {
+    std::vector<uint32_t> m_txs_to_request;
+    std::vector<Wtxid> m_txs_to_announce;
+    bool m_succeeded;
+};
+
 /** The parameters of a reconciliation request (REQTXRCNCL). */
 struct ReconciliationRequestParams {
     /** Size of our reconciliation set for the peer. */
@@ -69,10 +75,9 @@ struct ReconciliationRequestParams {
  * 3.  Once the initiator received a sketch from the peer, the initiator computes a local sketch,
  *     and combines the two sketches to attempt finding the difference in *sets*.
  * 4a. If the difference was not larger than estimated, see SUCCESS below.
- * 4b. If the difference was larger than estimated, initial txreconciliation fails. The initiator
- *     requests a larger sketch via an extension round (allowed only once).
- *     - If extension succeeds (a larger sketch is sufficient), see SUCCESS below.
- *     - If extension fails (a larger sketch is insufficient), see FAILURE below.
+ * 4b. If the difference was larger than estimated, see FAILURE below. Unlike BIP-330, there is no
+ *     extension round: reconciliation is a fallback to fanout, so a failure falls back to
+ *     announcing everything.
  *
  * SUCCESS. The initiator knows the full symmetrical difference and can request what the initiator
  *          is missing and announce to the peer what the peer is missing.
@@ -81,9 +86,8 @@ struct ReconciliationRequestParams {
  *          the corresponding set. Once the peer received the failure notification, the peer
  *          announces all transactions from their set.
 
- * This is a modification of the Erlay protocol (https://arxiv.org/abs/1905.10518) with two
- * changes (sketch extensions instead of bisections, and an extra INV exchange round), both
- * are motivated in BIP-330.
+ * This is a modification of the Erlay protocol (https://arxiv.org/abs/1905.10518) with an extra
+ * INV exchange round (motivated in BIP-330), and with no bisection or sketch extension.
  */
 class TxReconciliationTracker {
     const util::NotNullUniquePtr<TxReconciliationTrackerImpl> m_impl;
@@ -169,6 +173,14 @@ public:
      * to reconcile with us, return false.
      */
     bool ShouldRespondToReconciliationRequest(NodeId peer_id, std::vector<uint8_t>& skdata);
+
+    /**
+     * Step 3. Process a response to our reconciliation request.
+     * Returns an error if the peer seems to violate the protocol.
+     * Returns a structure containing data to request and announce, and a flag signaling
+     * whether reconciliation succeeded or failed.
+     */
+    util::Expected<HandleSketchResult, ReconciliationError> HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata);
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_H
