@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace node {
@@ -137,6 +138,13 @@ public:
      * After this, we won't be able to reconcile transactions with the peer.
      */
     void ForgetPeer(NodeId peer_id);
+
+    /**
+     * Among the given peers, find the inbound one that has gone the longest without completing a
+     * reconciliation round (or since it registered, if it has completed none), as long as that
+     * is more than INBOUND_RECON_STALE_TIMEOUT.
+     */
+    std::optional<NodeId> GetStalestInboundPeer(const std::set<NodeId>& peers, std::chrono::microseconds now) const;
 
     /**
      * Step 1. Add a to-be-announced transaction to the local reconciliation set of the target peer

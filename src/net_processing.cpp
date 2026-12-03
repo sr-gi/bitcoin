@@ -957,6 +957,9 @@ private:
     {
         return std::min(MAX_INBOUND_RECONCILIATION_PEERS, m_connman.GetMaxInboundFullRelay() / 3);
     }
+    /** Try to free up an inbound reconciliation slot by evicting one of the peers holding them.
+     *  @return whether a slot was freed */
+    bool EvictInboundReconciliationPeer() EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
 
     /** Number of full outbound peers with m_chain_sync.m_protect. */
     int m_full_outbound_peers_with_protect_from_disconnect GUARDED_BY(cs_main) = 0;
@@ -1829,7 +1832,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         // destructed.
         PeerRef peer = RemovePeer(nodeid);
         assert(peer != nullptr);
-        if (peer->m_has_inbound_reconciliation_slot) {
+        if (peer->m_has_inbound_reconciliation_slot.exchange(false)) {
             --m_inbound_reconciliation_peers;
             assert(m_inbound_reconciliation_peers >= 0);
         }
@@ -4227,10 +4230,11 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                 m_txreconciliation->EnqueuePeer(pfrom.GetId());
             } else if (pfrom.IsInboundConn()) {
                 // Inbound peers only take a reconciliation slot now that the handshake is
-                // complete, so that a peer cannot hold one by stalling it. Reconciliation is
-                // already negotiated and that cannot be undone, so if there are no slots left
-                // we disconnect the peer.
-                if (m_inbound_reconciliation_peers >= MaxInboundReconciliationPeers()) {
+                // complete, so that a peer cannot hold one by stalling it. If there are no
+                // slots left, we try to evict one of the peers holding them. Reconciliation
+                // is already negotiated and that cannot be undone, so if none can be evicted
+                // we disconnect this peer.
+                if (m_inbound_reconciliation_peers >= MaxInboundReconciliationPeers() && !EvictInboundReconciliationPeer()) {
                     LogDebug(BCLog::NET, "no inbound reconciliation slots left, %s", pfrom.DisconnectMsg());
                     pfrom.fDisconnect = true;
                 } else {
@@ -5632,6 +5636,40 @@ bool PeerManagerImpl::MaybeDiscourageAndDisconnect(CNode& pnode, Peer& peer)
     LogDebug(BCLog::NET, "Disconnecting and discouraging peer %d!\n", peer.m_id);
     if (m_banman) m_banman->Discourage(pnode.addr);
     pnode.fDisconnect = true;
+    return true;
+}
+
+bool PeerManagerImpl::EvictInboundReconciliationPeer()
+{
+    std::set<NodeId> slot_holders;
+    {
+        LOCK(m_peer_mutex);
+        for (const auto& [id, peer] : m_peer_map) {
+            if (peer->m_has_inbound_reconciliation_slot) slot_holders.insert(id);
+        }
+    }
+    // Like inbound eviction, never pick peers with the noban permission
+    m_connman.ForEachNode([&](const CNode* node) {
+        if (node->HasPermission(NetPermissionFlags::NoBan)) slot_holders.erase(node->GetId());
+    });
+
+    // Peers that have stopped reconciling go first. If there are none, select a peer as we do
+    // when making room for a new inbound connection.
+    std::optional<NodeId> evicted{m_txreconciliation->GetStalestInboundPeer(slot_holders, GetTime<std::chrono::microseconds>())};
+    if (evicted) {
+        m_connman.ForNode(*evicted, [](CNode* node) {
+            LogDebug(BCLog::NET, "evicting stale inbound reconciliation peer, %s", node->DisconnectMsg());
+            node->fDisconnect = true;
+            return true;
+        });
+    } else {
+        evicted = m_connman.EvictInboundPeerAmong(slot_holders);
+    }
+    if (!evicted) return false;
+
+    // Release the slot now, rather than when the peer is finalized
+    const PeerRef peer{GetPeerRef(*evicted)};
+    if (peer && peer->m_has_inbound_reconciliation_slot.exchange(false)) --m_inbound_reconciliation_peers;
     return true;
 }
 

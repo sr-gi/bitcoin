@@ -42,6 +42,7 @@
 #include <optional>
 #include <queue>
 #include <semaphore>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1381,6 +1382,13 @@ public:
     /** Maximum number of inbound peers that may relay transactions. */
     int GetMaxInboundFullRelay() const { return m_max_inbound_full_relay; }
 
+    /**
+     * Attempt to evict one of the given inbound peers, selecting it as we do when
+     * making room for a new inbound connection.
+     * @return  The peer marked for disconnect, if any (they may all be protected)
+     */
+    std::optional<NodeId> EvictInboundPeerAmong(const std::set<NodeId>& peers) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+
     bool AddNode(const AddedNodeParams& add) EXCLUSIVE_LOCKS_REQUIRED(!m_added_nodes_mutex);
     bool RemoveAddedNode(std::string_view node) EXCLUSIVE_LOCKS_REQUIRED(!m_added_nodes_mutex);
     bool AddedNodesContain(const CAddress& addr) const EXCLUSIVE_LOCKS_REQUIRED(!m_added_nodes_mutex);
@@ -1583,9 +1591,10 @@ private:
      * Try to find an inbound connection to evict.
      * @param[in] evict_tx_relay_peer_only  Whether to only select full relay peers for eviction
      * @param[in] protect_peer              Protect peer with node id
-     * @return                              True if a node was marked for disconnect
+     * @param[in] only_among                If set, only select among these peers
+     * @return                              The node marked for disconnect, if any
      */
-    bool AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+    std::optional<NodeId> AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer = std::nullopt, const std::set<NodeId>* only_among = nullptr) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
 
     /**
      * Open a new P2P connection.

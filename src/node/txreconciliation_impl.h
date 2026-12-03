@@ -90,6 +90,13 @@ inline constexpr uint32_t MAX_SKETCH_CAPACITY = MAX_RECONSET_SIZE + 1;
  */
 inline constexpr std::chrono::microseconds RECON_REQUEST_INTERVAL{30s};
 
+/**
+ * An inbound peer that has not completed a reconciliation round for this long is considered stale,
+ * and is the first to go when another peer needs its slot. Peers are expected to reconcile with us
+ * every RECON_REQUEST_INTERVAL.
+ */
+inline constexpr std::chrono::microseconds INBOUND_RECON_STALE_TIMEOUT{4 * RECON_REQUEST_INTERVAL};
+
 /** Represents phase of the current reconciliation round with a peer. */
 enum class ReconciliationPhase
 {
@@ -183,6 +190,12 @@ public:
      * we respond to that request with a sketch.
      */
     uint16_t m_remote_set_size{0};
+
+    /**
+     * When the peer last completed a reconciliation round, or when it registered if it has
+     * completed none. Only tracked for peers that initiate (inbound), to tell stale ones apart.
+     */
+    std::chrono::microseconds m_last_progress{0};
 
     TxReconciliationState(bool we_initiate, uint64_t k0, uint64_t k1) : m_we_initiate(we_initiate), m_hasher(k0, k1) {}
 
@@ -303,6 +316,8 @@ public:
     bool IsPeerNextToReconcileWith(NodeId peer_id, std::chrono::microseconds now) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     void ForgetPeer(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+    std::optional<NodeId> GetStalestInboundPeer(const std::set<NodeId>& peers, std::chrono::microseconds now) const EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     util::Expected<void, AddToSetError> AddToSet(NodeId peer_id, const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 

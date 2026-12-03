@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <set>
 #include <span>
 
 using namespace node;
@@ -37,6 +38,27 @@ struct TxReconciliationRelaySetup : public TestingSetup {
     {
         // We don't reconcile during IBD, so jump out of it to be able to test reconciliation.
         static_cast<TestChainstateManager&>(*m_node.chainman).JumpOutOfIbd();
+    }
+
+    /** Connect an inbound peer, without negotiating reconciliation. */
+    CNode& AddInboundPeer(NodeId id) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex)
+    {
+        auto* node = new CNode{id,
+                               /*sock=*/nullptr,
+                               CAddress{},
+                               /*nKeyedNetGroupIn=*/0,
+                               /*nLocalHostNonceIn=*/0,
+                               CAddress{},
+                               /*addrNameIn=*/"",
+                               ConnectionType::INBOUND,
+                               /*inbound_onion=*/false,
+                               /*network_key=*/0};
+        m_connman.AddTestNode(*node);
+        m_connman.Handshake(*node, /*successfully_connected=*/true,
+                            ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                            ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                            PROTOCOL_VERSION, /*relay_txs=*/true);
+        return *node;
     }
 
     /** Connect an inbound peer and complete a reconciliation handshake with it. */
@@ -485,6 +507,41 @@ BOOST_FIXTURE_TEST_CASE(AnnounceTxsFullReconciliationSet, TxReconciliationRelayS
     m_connman.ClearTestNodes();
 }
 
+// When an inbound peer negotiates reconciliation with no slots left and none of the peers holding
+// them is stale, one of those peers is evicted, selected as when we run out of inbound slots.
+BOOST_FIXTURE_TEST_CASE(EvictInboundReconciliationPeerTest, TxReconciliationRelaySetup)
+{
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    FakeNodeClock clock{};
+    // Mirrors MaxInboundReconciliationPeers in net_processing.cpp. The regular eviction logic
+    // protects up to 20 peers, so we need more than that for one to be evicted.
+    const int slots{std::min(30, m_connman.GetMaxInboundFullRelay() / 3)};
+    BOOST_REQUIRE_GT(slots, 20);
+
+    NodeId id{0};
+    std::vector<CNode*> slot_holders;
+    slot_holders.reserve(slots);
+    for (int i = 0; i < slots; ++i) slot_holders.push_back(&AddReconciliationPeer(id++));
+    // Peers that do not reconcile with us are never evicted to make room. These are younger and
+    // have a worse ping time than the slot holders, so among all inbound peers the regular logic
+    // would pick one of them.
+    for (CNode* node : slot_holders) node->m_min_ping_time = 1ms;
+    clock += 1s;
+    std::vector<CNode*> other_peers;
+    other_peers.reserve(10);
+    for (int i = 0; i < 10; ++i) other_peers.push_back(&AddInboundPeer(id++));
+    const auto disconnected = [](const CNode* node) { return node->fDisconnect.load(); };
+    BOOST_REQUIRE(std::ranges::none_of(slot_holders, disconnected));
+
+    clock += 1s;
+    const CNode& new_peer{AddReconciliationPeer(id++)};
+    BOOST_CHECK(!new_peer.fDisconnect);
+    BOOST_CHECK_EQUAL(std::ranges::count_if(slot_holders, disconnected), 1);
+    BOOST_CHECK(std::ranges::none_of(other_peers, disconnected));
+
+    m_connman.ClearTestNodes();
+}
+
 BOOST_AUTO_TEST_CASE(InitiateReconciliationRequestTest)
 {
     TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
@@ -905,6 +962,47 @@ BOOST_AUTO_TEST_CASE(HandleReconcilDiffTest)
     our_txs = respond_to_request(20, /*peer_set_size=*/1);
     BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, our_txs[0]));
     BOOST_REQUIRE(std::ranges::is_permutation(handle_diff(/*recon_result=*/false, {}), std::vector<Wtxid>(our_txs.begin() + 1, our_txs.end())));
+}
+
+BOOST_AUTO_TEST_CASE(GetStalestInboundPeerTest)
+{
+    FakeNodeClock clock{};
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0, peer_id1 = 1, outbound_peer = 2, pre_registered_peer = 3;
+    const std::set<NodeId> peers{peer_id0, peer_id1, outbound_peer, pre_registered_peer};
+    const auto stalest = [&](const std::set<NodeId>& among) { return tracker.GetStalestInboundPeer(among, GetTime<std::chrono::microseconds>()); };
+    const auto timeout{std::chrono::duration_cast<std::chrono::seconds>(INBOUND_RECON_STALE_TIMEOUT)};
+
+    // Two inbound peers register a second apart
+    AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/true);
+    clock += 1s;
+    AddRegisteredPeer(tracker, peer_id1, /*is_peer_inbound=*/true);
+    AddRegisteredPeer(tracker, outbound_peer, /*is_peer_inbound=*/false);
+    tracker.PreRegisterPeer(pre_registered_peer);
+
+    // A peer is not stale until more than INBOUND_RECON_STALE_TIMEOUT has passed since it registered
+    clock += timeout - 1s;
+    BOOST_CHECK(!stalest(peers));
+    clock += 1s;
+    BOOST_CHECK(stalest(peers) == peer_id0);
+    // Only the given peers are considered
+    BOOST_CHECK(!stalest({peer_id1, outbound_peer}));
+
+    // With both stale, the one that has gone the longest without reconciling is picked
+    clock += 1s;
+    BOOST_CHECK(stalest(peers) == peer_id0);
+
+    // Completing a round counts as progress, even if it fails
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size=*/0, Q_FORMATTED).has_value());
+    std::vector<uint8_t> skdata;
+    BOOST_REQUIRE(tracker.ShouldRespondToReconciliationRequest(peer_id0, skdata));
+    BOOST_CHECK(stalest(peers) == peer_id0);
+    BOOST_REQUIRE(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/false, /*remote_missing_short_ids=*/{}).has_value());
+    BOOST_CHECK(stalest(peers) == peer_id1);
+
+    // Peers we initiate with (outbound) and peers that are not registered are never picked
+    clock += 2 * timeout;
+    BOOST_CHECK(!stalest({outbound_peer, pre_registered_peer, /*unknown peer*/ 4}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

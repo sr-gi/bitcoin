@@ -1720,7 +1720,7 @@ std::pair<size_t, bool> CConnman::SocketSendData(CNode& node) const
  *   to forge.  In order to partition a node the attacker must be
  *   simultaneously better at all of them than honest peers.
  */
-bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer)
+std::optional<NodeId> CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer, const std::set<NodeId>* only_among)
 {
     AssertLockNotHeld(m_nodes_mutex);
 
@@ -1735,6 +1735,9 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
                 continue;
             }
             if (evict_tx_relay_peer_only && !node->m_relays_txs) {
+                continue;
+            }
+            if (only_among && !only_among->contains(node->GetId())) {
                 continue;
             }
             NodeEvictionCandidate candidate{
@@ -1758,7 +1761,7 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
     }
     const std::optional<NodeId> node_id_to_evict = SelectNodeToEvict(std::move(vEvictionCandidates));
     if (!node_id_to_evict) {
-        return false;
+        return std::nullopt;
     }
     LOCK(m_nodes_mutex);
     for (CNode* pnode : m_nodes) {
@@ -1771,10 +1774,10 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
                 pnode->ConnectedThroughNetwork(),
                 TicksSinceEpoch<std::chrono::seconds>(pnode->m_connected));
             pnode->fDisconnect = true;
-            return true;
+            return node_id_to_evict;
         }
     }
-    return false;
+    return std::nullopt;
 }
 
 void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
@@ -2592,9 +2595,14 @@ bool CConnman::EvictTxPeerIfFull(std::optional<NodeId> protect_peer)
         }
     }
     if (tx_inbound_peers > m_max_inbound_full_relay) {
-        return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/true, protect_peer);
+        return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/true, protect_peer).has_value();
     }
     return true;
+}
+
+std::optional<NodeId> CConnman::EvictInboundPeerAmong(const std::set<NodeId>& peers)
+{
+    return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/false, /*protect_peer=*/std::nullopt, &peers);
 }
 
 std::unordered_set<Network> CConnman::GetReachableEmptyNetworks() const
