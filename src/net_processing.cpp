@@ -4026,14 +4026,14 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         if (greatest_common_version >= WTXID_RELAY_VERSION && m_txreconciliation) {
             // Per BIP-330, we announce txreconciliation support if:
             // - protocol version per the peer's VERSION message supports WTXID_RELAY;
-            // - transaction relay is supported per the peer's VERSION message
-            // - this is not a block-relay-only connection and not a feeler
-            // - this is not an addr fetch connection.
-            // Inbound peers only take one of our reconciliation slots once they complete the
-            // handshake (see VERACK), so the offer does not depend on how many slots are left.
+            // - transaction relay is supported per the peer's VERSION message;
+            // - this is an outbound reconciliation connection, or an inbound one. Inbound peers
+            //   only take a reconciliation slot once they complete the handshake (see VERACK),
+            //   so the offer does not depend on how many slots are left.
             const auto* tx_relay = peer.GetTxRelay();
+            const bool offer_reconciliation{pfrom.IsOutboundReconciliationConn() || pfrom.IsInboundConn()};
             if (tx_relay && WITH_LOCK(tx_relay->m_bloom_filter_mutex, return tx_relay->m_relay_txs) &&
-                !pfrom.IsAddrFetchConn()) {
+                offer_reconciliation) {
                 const uint64_t recon_salt = m_txreconciliation->PreRegisterPeer(pfrom.GetId());
                 MakeAndPushMessage(pfrom, NetMsgType::SENDTXRCNCL,
                                    node::TXRECONCILIATION_VERSION, recon_salt);
