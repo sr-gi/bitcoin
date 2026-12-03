@@ -12,6 +12,8 @@
 #include <util/expected.h>
 #include <util/log.h>
 
+#include <algorithm>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -81,6 +83,20 @@ util::Expected<void, ReconciliationError> TxReconciliationTrackerImpl::RegisterP
     return {};
 }
 
+bool TxReconciliationTrackerImpl::EnqueuePeer(NodeId peer_id)
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+
+    const auto peer_state = GetRegisteredPeerState(peer_id);
+    // We only initiate reconciliations with outbound peers, so only they are queued.
+    if (!peer_state || !peer_state->m_we_initiate) return false;
+    if (std::find(m_queue.begin(), m_queue.end(), peer_id) != m_queue.end()) return false;
+
+    m_queue.push_back(peer_id);
+    return true;
+}
+
 bool TxReconciliationTrackerImpl::IsPeerRegistered(NodeId peer_id) const
 {
     AssertLockNotHeld(m_txreconciliation_mutex);
@@ -94,6 +110,11 @@ void TxReconciliationTrackerImpl::ForgetPeer(NodeId peer_id)
 {
     AssertLockNotHeld(m_txreconciliation_mutex);
     LOCK(m_txreconciliation_mutex);
+
+    // A registered outbound peer may not be queued yet (e.g. it is forgotten before completing
+    // the handshake), so this is a no-op in that case.
+    std::erase(m_queue, peer_id);
+
     if (m_states.erase(peer_id)) {
         LogDebug(BCLog::TXRECONCILIATION, "Forget txreconciliation state of peer=%d.", peer_id);
     }
@@ -170,6 +191,11 @@ util::Expected<void, ReconciliationError> TxReconciliationTracker::RegisterPeer(
 bool TxReconciliationTracker::IsPeerRegistered(NodeId peer_id) const
 {
     return m_impl->IsPeerRegistered(peer_id);
+}
+
+bool TxReconciliationTracker::EnqueuePeer(NodeId peer_id)
+{
+    return m_impl->EnqueuePeer(peer_id);
 }
 
 void TxReconciliationTracker::ForgetPeer(NodeId peer_id)
