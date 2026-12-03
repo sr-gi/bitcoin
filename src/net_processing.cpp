@@ -4184,6 +4184,12 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                 // we should forget about the reconciliation state here if this wasn't followed
                 // by WTXIDRELAY (since WTXIDRELAY can't be announced later).
                 m_txreconciliation->ForgetPeer(pfrom.GetId());
+
+                // For outbound reconciliation peers, we disconnect if they did not negotiate reconciliation.
+                if (pfrom.IsOutboundReconciliationConn()) {
+                    LogDebug(BCLog::NET, "reconciliation was not negotiated, %s", pfrom.DisconnectMsg());
+                    pfrom.fDisconnect = true;
+                }
             } else if (pfrom.IsInboundConn()) {
                 // Inbound peers only take a reconciliation slot now that the handshake is
                 // complete, so that a peer cannot hold one by stalling it. Reconciliation is
