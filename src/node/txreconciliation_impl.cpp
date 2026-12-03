@@ -244,7 +244,8 @@ std::optional<ReconciliationError> TxReconciliationTrackerImpl::RegisterPeer(Nod
     LogDebug(BCLog::TXRECONCILIATION, "Register peer=%d (inbound=%i).", peer_id, is_peer_inbound);
 
     const uint256 full_salt{ComputeSalt(local_salt, remote_salt)};
-    peer_state->second.emplace<TxReconciliationState>(!is_peer_inbound, full_salt.GetUint64(0), full_salt.GetUint64(1));
+    auto& state{peer_state->second.emplace<TxReconciliationState>(!is_peer_inbound, full_salt.GetUint64(0), full_salt.GetUint64(1))};
+    state.m_last_progress = GetTime<std::chrono::microseconds>();
     return std::nullopt;
 }
 
@@ -313,6 +314,26 @@ void TxReconciliationTrackerImpl::ForgetPeer(NodeId peer_id)
     if (m_states.erase(peer_id)) {
         LogDebug(BCLog::TXRECONCILIATION, "Forget txreconciliation state of peer=%d.", peer_id);
     }
+}
+
+std::optional<NodeId> TxReconciliationTrackerImpl::GetStalestInboundPeer(const std::set<NodeId>& peers, std::chrono::microseconds now) const
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+
+    std::optional<NodeId> stalest;
+    auto oldest_progress{now - INBOUND_RECON_STALE_TIMEOUT};
+    for (const NodeId peer_id : peers) {
+        const auto it{m_states.find(peer_id)};
+        if (it == m_states.end()) continue;
+        const auto* peer_state{std::get_if<TxReconciliationState>(&it->second)};
+        if (!peer_state || peer_state->m_we_initiate) continue;
+        if (peer_state->m_last_progress < oldest_progress) {
+            oldest_progress = peer_state->m_last_progress;
+            stalest = peer_id;
+        }
+    }
+    return stalest;
 }
 
 std::optional<AddToSetError> TxReconciliationTrackerImpl::AddToSet(NodeId peer_id, const Wtxid& wtxid)
@@ -562,6 +583,7 @@ std::variant<std::vector<Wtxid>, ReconciliationError> TxReconciliationTrackerImp
 
     // Update local reconciliation state for the peer.
     peer_state->Clear();
+    peer_state->m_last_progress = GetTime<std::chrono::microseconds>();
 
     LogDebug(BCLog::TXRECONCILIATION, "Finalizing reconciliation init by peer=%d with result=%i, announcing %i txs (requested by shortID).",
         peer_id, recon_result, remote_missing.size());
@@ -602,6 +624,11 @@ bool TxReconciliationTracker::IsPeerNextToReconcileWith(NodeId peer_id, std::chr
 void TxReconciliationTracker::ForgetPeer(NodeId peer_id)
 {
     m_impl->ForgetPeer(peer_id);
+}
+
+std::optional<NodeId> TxReconciliationTracker::GetStalestInboundPeer(const std::set<NodeId>& peers, std::chrono::microseconds now) const
+{
+    return m_impl->GetStalestInboundPeer(peers, now);
 }
 
 std::optional<AddToSetError> TxReconciliationTracker::AddToSet(NodeId peer_id, const Wtxid& wtxid)

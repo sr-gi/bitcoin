@@ -5,6 +5,8 @@
 """Test SENDTXRCNCL message
 """
 
+import time
+
 from test_framework.messages import (
     msg_sendtxrcncl,
     msg_verack,
@@ -42,6 +44,8 @@ MAX_TX_RELAY_INBOUND_PEERS = 30
 # The node allows up to 30 inbound reconciliation peers, but no more than a third of its
 # tx-relaying inbound slots (see MaxInboundReconciliationPeers in net_processing.cpp).
 MAX_INBOUND_RECONCILIATION_PEERS = MAX_TX_RELAY_INBOUND_PEERS // 3
+# Taken from txreconciliation_impl.h
+INBOUND_RECON_STALE_TIMEOUT = 120
 
 class SendTxrcnclReceiver(P2PInterface):
     def __init__(self):
@@ -122,7 +126,8 @@ class SendTxRcnclTest(BitcoinTestFramework):
         # are accepted as regular peers.
         regular_peers = self.add_regular_peers_up_to_tx_relay_capacity()
         assert all(peer.sendtxrcncl_msg_received for peer in regular_peers)
-        # One that negotiates is disconnected, since the negotiation cannot be undone
+        # One that negotiates needs the slot of another peer. With this few of them they are all
+        # protected from eviction, so it is disconnected, since the negotiation cannot be undone.
         with self.nodes[0].assert_debug_log(['no inbound reconciliation slots left']):
             self.add_inbound_negotiator(wait_for_verack=False).wait_for_disconnect()
         # No other peer is affected, even with no tx-relay capacity left: a peer we disconnect
@@ -130,6 +135,23 @@ class SendTxRcnclTest(BitcoinTestFramework):
         for peer in peers + regular_peers:
             peer.sync_with_ping()
         self.disconnect_p2ps_and_wait_for_slots()
+
+        self.log.info('An inbound peer that has stopped reconciling is the first to lose its slot')
+        self.nodes[0].setmocktime(int(time.time()))
+        stalest_peer = self.add_inbound_negotiator()
+        self.nodes[0].bumpmocktime(1)
+        peers = [self.add_inbound_negotiator() for _ in range(MAX_INBOUND_RECONCILIATION_PEERS - 1)]
+        peers += self.add_regular_peers_up_to_tx_relay_capacity()
+        # None of them has reconciled, so they all become stale. The first one has been so for longer.
+        self.nodes[0].bumpmocktime(INBOUND_RECON_STALE_TIMEOUT)
+        with self.nodes[0].assert_debug_log(['evicting stale inbound reconciliation peer']):
+            self.add_inbound_negotiator()
+            stalest_peer.wait_for_disconnect()
+        # Evicting it also made room among the tx-relaying peers, so nobody else is evicted
+        for peer in peers:
+            peer.sync_with_ping()
+        self.disconnect_p2ps_and_wait_for_slots()
+        self.nodes[0].setmocktime(0)
 
         self.log.info('Slots are released on disconnection, and not taken before the handshake completes')
         # These negotiate reconciliation but withhold VERACK, so they must not take any slot
