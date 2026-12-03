@@ -222,6 +222,19 @@ BOOST_AUTO_TEST_CASE(ForgetPeerTest)
     BOOST_REQUIRE(tracker.IsPeerRegistered(peer_id0));
     tracker.ForgetPeer(peer_id0);
     BOOST_REQUIRE(!tracker.IsPeerRegistered(peer_id0));
+
+    // A registered outbound peer that was never queued (it did not complete the handshake) can be
+    // removed
+    AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/false);
+    tracker.ForgetPeer(peer_id0);
+    BOOST_REQUIRE(!tracker.IsPeerRegistered(peer_id0));
+
+    // Removing a queued peer takes it out of the queue, so it can be queued again if it comes back
+    for (int i = 0; i < 2; ++i) {
+        AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/false);
+        BOOST_REQUIRE(tracker.EnqueuePeer(peer_id0));
+        tracker.ForgetPeer(peer_id0);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(AddToSetTest)
