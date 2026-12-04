@@ -4015,9 +4015,6 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             // MakeAndPushFeature(pfrom, NetMsgFeature::FOO, uint32_t{1});
         }
 
-        // If we have too many tx-relaying inbound peers, attempt to evict an existing one.
-        // Only if this fails, disconnect this peer.
-        if (MaybeDisconnectForTxRelayCapacity(pfrom, msg_type, /*protect_peer=*/pfrom.GetId())) return;
         MakeAndPushMessage(pfrom, NetMsgType::VERACK);
 
         // Potentially mark this peer as a preferred download peer.
@@ -4159,6 +4156,11 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                 m_txreconciliation->ForgetPeer(pfrom.GetId());
             }
         }
+
+        // If we have too many tx-relaying inbound peers, attempt to evict an existing one.
+        // Only if this fails, disconnect this peer. Skip this if we are already disconnecting
+        // the peer because there was no reconciliation slot for it.
+        if (!pfrom.fDisconnect && MaybeDisconnectForTxRelayCapacity(pfrom, msg_type, /*protect_peer=*/pfrom.GetId())) return;
 
         {
             LOCK2(::cs_main, m_tx_download_mutex);

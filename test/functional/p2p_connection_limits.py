@@ -50,8 +50,9 @@ class P2PConnectionLimits(BitcoinTestFramework):
         node.add_p2p_connection(P2PInterface())
 
         self.log.info('Connect a full-relay inbound peer - test that eviction is triggered')
-        # Since there is no unprotected peer to evict here, the new peer is dropped instead.
-        with node.assert_debug_log(['failed to find a tx-relaying eviction candidate - connection dropped'], timeout=2):
+        # Since there is no unprotected peer to evict here, the new peer is dropped instead, once
+        # it completes the handshake.
+        with node.assert_debug_log(['failed to find a tx-relaying eviction candidate - connection dropped after verack message'], timeout=2):
             self.nodes[0].add_p2p_connection(P2PInterface(), expect_success=False, wait_for_verack=False)
         self.wait_until(lambda: len(node.getpeerinfo()) == 1)
         node.disconnect_p2ps()
