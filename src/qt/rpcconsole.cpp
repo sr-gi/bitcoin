@@ -476,6 +476,10 @@ RPCConsole::RPCConsole(interfaces::Node& node, const PlatformStyle *_platformSty
             relays all network information. This is the default behavior for
             outbound connections. */
         tr("Outbound Full Relay: default"),
+        /*: Explanatory text for an outbound peer connection that relays all
+            network information, exchanging transactions via reconciliation
+            instead of announcing them. */
+        tr("Outbound Full Reconciliation: reconciles transactions instead of announcing them"),
         /*: Explanatory text for an outbound peer connection that relays
             network information about blocks and not transactions or addresses. */
         tr("Outbound Block Relay: does not relay transactions or addresses"),

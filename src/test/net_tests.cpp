@@ -1842,4 +1842,24 @@ BOOST_AUTO_TEST_CASE(addlocal_onlynet_externalip)
     fDiscover = discover_orig;
 }
 
+BOOST_AUTO_TEST_CASE(outbound_reconciliation_slots)
+{
+    ConnmanTestMsg connman{0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params()};
+    const auto slots = [&](int max_automatic_connections, int requested_slots) {
+        CConnman::Options options;
+        options.m_max_automatic_connections = max_automatic_connections;
+        options.m_max_outbound_full_reconciliation = requested_slots;
+        connman.Init(options);
+        return connman.GetMaxOutboundFullReconciliation();
+    };
+
+    BOOST_CHECK_EQUAL(slots(DEFAULT_MAX_PEER_CONNECTIONS, MAX_OUTBOUND_FULL_RECONCILIATION_CONNECTIONS), MAX_OUTBOUND_FULL_RECONCILIATION_CONNECTIONS);
+    BOOST_CHECK_EQUAL(slots(DEFAULT_MAX_PEER_CONNECTIONS, 0), 0);
+    // With few automatic connections, only those that the full-relay and block-relay slots
+    // leave are available
+    const int other_outbound_slots{MAX_OUTBOUND_FULL_RELAY_CONNECTIONS + MAX_BLOCK_RELAY_ONLY_CONNECTIONS};
+    BOOST_CHECK_EQUAL(slots(other_outbound_slots + 1, MAX_OUTBOUND_FULL_RECONCILIATION_CONNECTIONS), 1);
+    BOOST_CHECK_EQUAL(slots(other_outbound_slots, MAX_OUTBOUND_FULL_RECONCILIATION_CONNECTIONS), 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

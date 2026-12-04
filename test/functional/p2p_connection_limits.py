@@ -25,6 +25,7 @@ class P2PConnectionLimits(BitcoinTestFramework):
 
     def run_test(self):
         self.test_inbound_limits()
+        self.test_reconciliation_outbound_slots()
 
     def create_blocks_only_version(self):
         no_txrelay_version_msg = msg_version()
@@ -43,6 +44,26 @@ class P2PConnectionLimits(BitcoinTestFramework):
         version_msg.relay = 0
         return version_msg
 
+    def check_single_inbound_slot(self):
+        node = self.nodes[0]
+        # Blocks-only peers, so that the limit on tx-relaying inbound peers does not get in the way
+        peer = node.add_p2p_connection(P2PInterface(), send_version=False, wait_for_verack=False)
+        peer.send_without_ping(self.create_blocks_only_version())
+        peer.wait_for_verack()
+        with node.assert_debug_log(['failed to find an eviction candidate - connection dropped (full)'], timeout=2):
+            node.add_p2p_connection(P2PInterface(), send_version=False, wait_for_verack=False, expect_success=False)
+        self.wait_until(lambda: len(node.getpeerinfo()) == 1)
+
+    def test_reconciliation_outbound_slots(self):
+        self.log.info('Test that outbound reconciliation slots are taken out of the inbound ones')
+        # 11 slots for the usual outbound connections plus 4 for reconciliation ones leave 1 inbound slot
+        self.restart_node(0, ['-maxconnections=16', '-txreconciliation'])
+        self.check_single_inbound_slot()
+
+        self.log.info('Test that there are no outbound reconciliation slots under -blocksonly')
+        self.restart_node(0, ['-maxconnections=12', '-txreconciliation', '-blocksonly'])
+        self.check_single_inbound_slot()
+
     def test_inbound_limits(self):
         node = self.nodes[0]
 
@@ -50,8 +71,9 @@ class P2PConnectionLimits(BitcoinTestFramework):
         node.add_p2p_connection(P2PInterface())
 
         self.log.info('Connect a full-relay inbound peer - test that eviction is triggered')
-        # Since there is no unprotected peer to evict here, the new peer is dropped instead.
-        with node.assert_debug_log(['failed to find a tx-relaying eviction candidate - connection dropped'], timeout=2):
+        # Since there is no unprotected peer to evict here, the new peer is dropped instead, once
+        # it completes the handshake.
+        with node.assert_debug_log(['failed to find a tx-relaying eviction candidate - connection dropped after verack message'], timeout=2):
             self.nodes[0].add_p2p_connection(P2PInterface(), expect_success=False, wait_for_verack=False)
         self.wait_until(lambda: len(node.getpeerinfo()) == 1)
         node.disconnect_p2ps()
