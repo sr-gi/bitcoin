@@ -2168,6 +2168,8 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman,
     // While Erlay support is incomplete, it must be enabled explicitly via -txreconciliation.
     // This argument can go away after Erlay support is complete.
     if (opts.reconcile_txs) {
+        // Init does not allow -txreconciliation together with -blocksonly
+        Assume(!opts.ignore_incoming_txs);
         m_txreconciliation = std::make_unique<node::TxReconciliationTracker>(node::TXRECONCILIATION_VERSION);
     }
 }
@@ -4003,13 +4005,12 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             // - protocol version per the peer's VERSION message supports WTXID_RELAY;
             // - transaction relay is supported per the peer's VERSION message
             // - this is not a block-relay-only connection and not a feeler
-            // - this is not an addr fetch connection;
-            // - we are not in -blocksonly mode.
+            // - this is not an addr fetch connection.
             // Inbound peers only take one of our reconciliation slots once they complete the
             // handshake (see VERACK), so the offer does not depend on how many slots are left.
             const auto* tx_relay = peer.GetTxRelay();
             if (tx_relay && WITH_LOCK(tx_relay->m_bloom_filter_mutex, return tx_relay->m_relay_txs) &&
-                !pfrom.IsAddrFetchConn() && !m_opts.ignore_incoming_txs) {
+                !pfrom.IsAddrFetchConn()) {
                 const uint64_t recon_salt = m_txreconciliation->PreRegisterPeer(pfrom.GetId());
                 MakeAndPushMessage(pfrom, NetMsgType::SENDTXRCNCL,
                                    node::TXRECONCILIATION_VERSION, recon_salt);
