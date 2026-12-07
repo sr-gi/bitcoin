@@ -233,11 +233,10 @@ class SendTxRcnclTest(BitcoinTestFramework):
         assert not peer.sendtxrcncl_msg_received
         self.nodes[0].disconnect_p2ps()
 
-        self.log.info('SENDTXRCNCL not sent if blocksonly is set')
-        self.restart_node(0, ["-txreconciliation", "-blocksonly"])
-        peer = self.nodes[0].add_p2p_connection(SendTxrcnclReceiver(), send_version=True, wait_for_verack=True)
-        assert not peer.sendtxrcncl_msg_received
-        self.nodes[0].disconnect_p2ps()
+        self.log.info('-txreconciliation cannot be combined with -blocksonly')
+        self.stop_node(0)
+        self.nodes[0].assert_start_raises_init_error(
+            ['-txreconciliation', '-blocksonly'], 'Error: Cannot set -txreconciliation together with -blocksonly')
 
         # Check everything concerning *receiving* SENDTXRCNCL
         # First, receiving from *inbound*.
