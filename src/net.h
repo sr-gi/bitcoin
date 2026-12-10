@@ -42,6 +42,7 @@
 #include <optional>
 #include <queue>
 #include <semaphore>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -72,6 +73,8 @@ inline constexpr unsigned int MAX_PROTOCOL_MESSAGE_LENGTH = 4 * 1000 * 1000;
 inline constexpr unsigned int MAX_SUBVERSION_LENGTH = 256;
 /** Maximum number of automatic outgoing nodes over which we'll relay everything (blocks, tx, addrs, etc) */
 inline constexpr int MAX_OUTBOUND_FULL_RELAY_CONNECTIONS = 8;
+/** Maximum number of automatic outgoing nodes used for reconciliation */
+inline constexpr int MAX_OUTBOUND_RECONCILIATION_CONNECTIONS = 4;
 /** Maximum number of addnode outgoing nodes */
 inline constexpr int MAX_ADDNODE_CONNECTIONS = 8;
 /** Maximum number of block-relay-only outgoing connections */
@@ -784,6 +787,7 @@ public:
     bool IsOutboundOrBlockRelayConn() const {
         switch (m_conn_type) {
             case ConnectionType::OUTBOUND_FULL_RELAY:
+            case ConnectionType::OUTBOUND_RECONCILIATION:
             case ConnectionType::BLOCK_RELAY:
                 return true;
             case ConnectionType::INBOUND:
@@ -801,6 +805,11 @@ public:
         return m_conn_type == ConnectionType::OUTBOUND_FULL_RELAY;
     }
 
+    bool IsOutboundReconciliationConn() const
+    {
+        return m_conn_type == ConnectionType::OUTBOUND_RECONCILIATION;
+    }
+
     bool IsManualConn() const {
         return m_conn_type == ConnectionType::MANUAL;
     }
@@ -813,6 +822,7 @@ public:
         case ConnectionType::BLOCK_RELAY:
         case ConnectionType::ADDR_FETCH:
         case ConnectionType::PRIVATE_BROADCAST:
+        case ConnectionType::OUTBOUND_RECONCILIATION:
                 return false;
         case ConnectionType::OUTBOUND_FULL_RELAY:
         case ConnectionType::MANUAL:
@@ -857,6 +867,7 @@ public:
             case ConnectionType::FEELER:
                 return false;
             case ConnectionType::OUTBOUND_FULL_RELAY:
+            case ConnectionType::OUTBOUND_RECONCILIATION:
             case ConnectionType::BLOCK_RELAY:
             case ConnectionType::ADDR_FETCH:
             case ConnectionType::PRIVATE_BROADCAST:
@@ -1096,6 +1107,7 @@ public:
         ServiceFlags m_local_services = NODE_NONE;
         int m_max_automatic_connections = DEFAULT_MAX_PEER_CONNECTIONS;
         int m_full_relay_inbound_percent = DEFAULT_FULL_RELAY_INBOUND_PCT;
+        int m_max_outbound_reconciliation = 0;
         CClientUIInterface* uiInterface = nullptr;
         NetEventsInterface* m_msgproc = nullptr;
         BanMan* m_banman = nullptr;
@@ -1129,7 +1141,10 @@ public:
         m_max_automatic_connections = connOptions.m_max_automatic_connections;
         m_max_outbound_full_relay = std::min(MAX_OUTBOUND_FULL_RELAY_CONNECTIONS, m_max_automatic_connections);
         m_max_outbound_block_relay = std::min(MAX_BLOCK_RELAY_ONLY_CONNECTIONS, m_max_automatic_connections - m_max_outbound_full_relay);
-        m_max_automatic_outbound = m_max_outbound_full_relay + m_max_outbound_block_relay + m_max_feeler;
+        m_max_outbound_reconciliation = std::min(connOptions.m_max_outbound_reconciliation, m_max_automatic_connections - m_max_outbound_block_relay - m_max_outbound_full_relay);
+        m_max_automatic_outbound = m_max_outbound_full_relay + m_max_outbound_reconciliation + m_max_outbound_block_relay + m_max_feeler;
+        // TODO: reconciliation slots are subtracted here like any other outbound, shrinking our
+        // inbound budget. Should we increase the inbound budget to compensate?
         m_max_inbound = std::max(0, m_max_automatic_connections - m_max_automatic_outbound);
         m_max_inbound_full_relay = std::max(0, static_cast<int>(connOptions.m_full_relay_inbound_percent / 100.0 * m_max_inbound));
         m_use_addrman_outgoing = connOptions.m_use_addrman_outgoing;
@@ -1364,6 +1379,16 @@ public:
      */
     bool EvictTxPeerIfFull(std::optional<NodeId> protect_peer = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
 
+    /** Maximum number of inbound peers that may relay transactions. */
+    int GetMaxInboundFullRelay() const { return m_max_inbound_full_relay; }
+
+    /**
+     * Attempt to evict one of the given inbound peers, selecting it as we do when
+     * making room for a new inbound connection.
+     * @return  The peer marked for disconnect, if any (they may all be protected)
+     */
+    std::optional<NodeId> EvictInboundPeerAmong(const std::set<NodeId>& peers) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+
     bool AddNode(const AddedNodeParams& add) EXCLUSIVE_LOCKS_REQUIRED(!m_added_nodes_mutex);
     bool RemoveAddedNode(std::string_view node) EXCLUSIVE_LOCKS_REQUIRED(!m_added_nodes_mutex);
     bool AddedNodesContain(const CAddress& addr) const EXCLUSIVE_LOCKS_REQUIRED(!m_added_nodes_mutex);
@@ -1566,9 +1591,10 @@ private:
      * Try to find an inbound connection to evict.
      * @param[in] evict_tx_relay_peer_only  Whether to only select full relay peers for eviction
      * @param[in] protect_peer              Protect peer with node id
-     * @return                              True if a node was marked for disconnect
+     * @param[in] only_among                If set, only select among these peers
+     * @return                              The node marked for disconnect, if any
      */
-    bool AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+    std::optional<NodeId> AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer = std::nullopt, const std::set<NodeId>* only_among = nullptr) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
 
     /**
      * Open a new P2P connection.
@@ -1732,6 +1758,9 @@ private:
 
     // How many full-relay (tx, block, addr) outbound peers we want
     int m_max_outbound_full_relay;
+
+    // How many reconciliation outbound peers we want (tx via reconciliation, block, addr)
+    int m_max_outbound_reconciliation;
 
     // How many block-relay only outbound peers we want
     // We do not relay tx or addr messages with these peers

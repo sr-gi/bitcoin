@@ -102,10 +102,14 @@ static constexpr auto HEADERS_DOWNLOAD_TIMEOUT_BASE = 15min;
 static constexpr auto HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER = 1ms;
 /** How long to wait for a peer to respond to a getheaders request */
 static constexpr auto HEADERS_RESPONSE_TIME{2min};
-/** Protect at least this many outbound peers from disconnection due to slow/
+/** Protect at least this many full outbound peers from disconnection due to slow/
  * behind headers chain.
  */
-static constexpr int32_t MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT = 4;
+static constexpr int32_t MAX_FULL_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT = 4;
+/** Protect at least this many outbound reconciliation peers from disconnection due to
+ * slow/behind headers chain.
+ */
+static constexpr int32_t MAX_OUTBOUND_RECONCILIATION_PEERS_TO_PROTECT_FROM_DISCONNECT = 2;
 /** Timeout for (unprotected) outbound peers to sync to our chainwork */
 static constexpr auto CHAIN_SYNC_TIMEOUT{20min};
 /** How frequently to check for stale tips */
@@ -286,6 +290,8 @@ struct Peer {
 
     /** Whether this peer relays txs via wtxid */
     std::atomic<bool> m_wtxid_relay{false};
+    /** Whether this (inbound) peer holds one of our inbound reconciliation slots. */
+    std::atomic<bool> m_has_inbound_reconciliation_slot{false};
     /** The feerate in the most recent BIP133 `feefilter` message sent to the peer.
      *  It is *not* a p2p protocol violation for the peer to send us
      *  transactions with a lower fee rate than this. See BIP133. */
@@ -471,7 +477,9 @@ struct CNodeState {
       * marked as protected if all of these are true:
       *   - its connection type is IsBlockOnlyConn() == false
       *   - it gave us a valid connecting header
-      *   - we haven't reached MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT yet
+      *   - we haven't reached the protection budget for its connection type yet
+      *     (MAX_FULL_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT for full outbound peers,
+      *     MAX_OUTBOUND_RECONCILIATION_PEERS_TO_PROTECT_FROM_DISCONNECT for reconciliation ones)
       *   - its chain tip has at least as much work as ours
       *
       * CHAIN_SYNC_TIMEOUT: if a peer's best known block has less work than our tip,
@@ -581,6 +589,8 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &block, const CBlockIndex* pindex) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
+    void TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence) override;
+    void MempoolTransactionsRemovedForBlock(const std::shared_ptr<const CBlock>& block, const std::vector<RemovedMempoolTransactionInfo>& txs_removed_for_block, unsigned int block_height) override;
     void UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void BlockChecked(const std::shared_ptr<const CBlock>& block, const BlockValidationState& state) override
@@ -816,6 +826,15 @@ private:
         if (!Assume(feature_data.size() <= MAX_FEATUREDATA_LENGTH)) return;
         MakeAndPushMessage(node, NetMsgType::FEATURE, feature_id, std::move(feature_data));
     }
+    /** Collect transactions to announce to a given peer into `invs`. If the node support reconciliation,
+     * add them to its reconciliation set instead (but only if `from_post_reconciliation` is false). */
+    void AnnounceTxs(CNode& node, const Peer& peer, Peer::TxRelay& tx_relay,
+                     std::vector<CTransactionRef> txs, bool from_post_reconciliation,
+                     std::vector<CInv>& invs)
+        EXCLUSIVE_LOCKS_REQUIRED(tx_relay.m_tx_inventory_mutex, !tx_relay.m_bloom_filter_mutex);
+
+    /** Immediately announce transactions to a given peer via INV message(s). Used to send transaction after reconciliation */
+    void AnnounceReconciliationTxs(std::vector<Wtxid> remote_missing_wtxids, CNode& node, Peer& peer);
 
     /** Send a version message to a peer */
     void PushNodeVersion(CNode& pnode, const Peer& peer);
@@ -866,7 +885,7 @@ private:
     Mutex m_tx_download_mutex ACQUIRED_BEFORE(m_mempool.cs);
     node::TxDownloadManager m_txdownloadman GUARDED_BY(m_tx_download_mutex);
 
-    std::unique_ptr<TxReconciliationTracker> m_txreconciliation;
+    std::unique_ptr<node::TxReconciliationTracker> m_txreconciliation;
 
     /** The height of the best chain */
     std::atomic<int> m_best_height{-1};
@@ -924,8 +943,36 @@ private:
      */
     std::map<uint256, std::pair<NodeId, bool>> mapBlockSource GUARDED_BY(cs_main);
 
-    /** Number of outbound peers with m_chain_sync.m_protect. */
-    int m_outbound_peers_with_protect_from_disconnect GUARDED_BY(cs_main) = 0;
+    // TODO: 30 and 1/3 are magic numbers. Increase the number of inbounds and reserve that for
+    // reconciliation peers.
+    /** Maximum number of inbound reconciliation peers. */
+    static constexpr int MAX_INBOUND_RECONCILIATION_PEERS{30};
+    /** Number of inbound reconciliation peers. They are counted once they complete the
+     *  handshake having negotiated reconciliation. */
+    std::atomic<int> m_inbound_reconciliation_peers{0};
+    /** How many inbound peers may reconcile with us: MAX_INBOUND_RECONCILIATION_PEERS, but
+     *  no more than a third of our transaction-relaying inbound slots, which they also
+     *  take, so that they cannot use them all up. */
+    int MaxInboundReconciliationPeers() const
+    {
+        return std::min(MAX_INBOUND_RECONCILIATION_PEERS, m_connman.GetMaxInboundFullRelay() / 3);
+    }
+    /** Try to free up an inbound reconciliation slot by evicting one of the peers holding them.
+     *  @return whether a slot was freed */
+    bool EvictInboundReconciliationPeer() EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+
+    /** Number of full outbound peers with m_chain_sync.m_protect. */
+    int m_full_outbound_peers_with_protect_from_disconnect GUARDED_BY(cs_main) = 0;
+
+    /** Number of outbound reconciliation peers with m_chain_sync.m_protect. */
+    int m_outbound_reconciliation_peers_with_protect_from_disconnect GUARDED_BY(cs_main) = 0;
+
+    /** The chain sync protection counter that peers of this connection type draw from. */
+    int& ProtectedPeersCounter(const CNode& node) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        return node.IsOutboundReconciliationConn() ? m_outbound_reconciliation_peers_with_protect_from_disconnect :
+                                                     m_full_outbound_peers_with_protect_from_disconnect;
+    }
 
     /** Number of preferable block download peers. */
     int m_num_preferred_download_peers GUARDED_BY(cs_main){0};
@@ -1785,6 +1832,10 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         // destructed.
         PeerRef peer = RemovePeer(nodeid);
         assert(peer != nullptr);
+        if (peer->m_has_inbound_reconciliation_slot.exchange(false)) {
+            --m_inbound_reconciliation_peers;
+            assert(m_inbound_reconciliation_peers >= 0);
+        }
     }
     CNodeState *state = State(nodeid);
     assert(state != nullptr);
@@ -1811,8 +1862,9 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     m_num_preferred_download_peers -= state->fPreferredDownload;
     m_peers_downloading_from -= (!state->vBlocksInFlight.empty());
     assert(m_peers_downloading_from >= 0);
-    m_outbound_peers_with_protect_from_disconnect -= state->m_chain_sync.m_protect;
-    assert(m_outbound_peers_with_protect_from_disconnect >= 0);
+    int& protected_peers{ProtectedPeersCounter(node)};
+    protected_peers -= state->m_chain_sync.m_protect;
+    assert(protected_peers >= 0);
 
     m_node_states.erase(nodeid);
 
@@ -1821,7 +1873,9 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         assert(mapBlocksInFlight.empty());
         assert(m_num_preferred_download_peers == 0);
         assert(m_peers_downloading_from == 0);
-        assert(m_outbound_peers_with_protect_from_disconnect == 0);
+        assert(m_full_outbound_peers_with_protect_from_disconnect == 0);
+        assert(m_outbound_reconciliation_peers_with_protect_from_disconnect == 0);
+        assert(m_inbound_reconciliation_peers == 0);
         WITH_LOCK(m_tx_download_mutex, m_txdownloadman.CheckIsEmpty());
     }
     } // cs_main
@@ -2143,10 +2197,11 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman,
       m_inbound_inv_bucket(/*rate=*/m_opts.tx_send_rate, /*mult=*/1.0),
       m_outbound_inv_bucket(/*rate=*/m_opts.tx_send_rate, /*mult=*/OUTBOUND_INVENTORY_BUCKET_MULTIPLIER)
 {
-    // While Erlay support is incomplete, it must be enabled explicitly via -txreconciliation.
-    // This argument can go away after Erlay support is complete.
+    // Transaction reconciliation (Erlay) is opt-in: it must be enabled explicitly via -txreconciliation.
     if (opts.reconcile_txs) {
-        m_txreconciliation = std::make_unique<TxReconciliationTracker>(TXRECONCILIATION_VERSION);
+        // Init does not allow -txreconciliation together with -blocksonly
+        Assume(!opts.ignore_incoming_txs);
+        m_txreconciliation = std::make_unique<node::TxReconciliationTracker>(node::TXRECONCILIATION_VERSION);
     }
 }
 
@@ -2216,6 +2271,27 @@ void PeerManagerImpl::BlockConnected(
         LOCK(m_tx_download_mutex);
         m_txdownloadman.BlockConnected(pblock);
     }
+}
+
+void PeerManagerImpl::TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence)
+{
+    // A transaction we can no longer serve must not stay in any reconciliation set: it would be
+    // sketched, asked for, and then dropped, wasting sketch capacity and a round trip.
+    if (m_txreconciliation) m_txreconciliation->RemoveFromSets({tx->GetWitnessHash()});
+}
+
+void PeerManagerImpl::MempoolTransactionsRemovedForBlock(const std::shared_ptr<const CBlock>& block, const std::vector<RemovedMempoolTransactionInfo>& txs_removed_for_block, unsigned int block_height)
+{
+    // Mined transactions are the bulk of the case above: removeUnchecked deliberately skips
+    // TransactionRemovedFromMempool for MemPoolRemovalReason::BLOCK, so they only arrive here.
+    if (!m_txreconciliation) return;
+
+    std::vector<Wtxid> wtxids;
+    wtxids.reserve(txs_removed_for_block.size());
+    for (const auto& removed : txs_removed_for_block) {
+        wtxids.push_back(removed.info.m_tx->GetWitnessHash());
+    }
+    m_txreconciliation->RemoveFromSets(wtxids);
 }
 
 void PeerManagerImpl::BlockDisconnected(const std::shared_ptr<const CBlock> &block, const CBlockIndex* pindex)
@@ -3199,16 +3275,21 @@ void PeerManagerImpl::UpdatePeerStateForReceivedHeaders(CNode& pfrom,
         }
     }
 
-    // If this is an outbound full-relay peer, check to see if we should protect
-    // it from the bad/lagging chain logic.
+    // If this is an outbound full-relay or reconciliation peer, check to see if we should
+    // protect it from the bad/lagging chain logic.
     // Note that outbound block-relay peers are excluded from this protection, and
     // thus always subject to eviction under the bad/lagging chain logic.
+    // Reconciliation peers are protected out of their own budget, so that they cannot
+    // use up the protection our full outbound peers rely on.
     // See ChainSyncTimeoutState.
-    if (!pfrom.fDisconnect && pfrom.IsFullOutboundConn() && nodestate->pindexBestKnownBlock != nullptr) {
-        if (m_outbound_peers_with_protect_from_disconnect < MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT && nodestate->pindexBestKnownBlock->nChainWork >= m_chainman.ActiveChain().Tip()->nChainWork && !nodestate->m_chain_sync.m_protect) {
+    const bool is_reconciliation{pfrom.IsOutboundReconciliationConn()};
+    if (!pfrom.fDisconnect && (pfrom.IsFullOutboundConn() || is_reconciliation) && nodestate->pindexBestKnownBlock != nullptr) {
+        int& protected_peers{ProtectedPeersCounter(pfrom)};
+        const int32_t max_protected_peers{is_reconciliation ? MAX_OUTBOUND_RECONCILIATION_PEERS_TO_PROTECT_FROM_DISCONNECT : MAX_FULL_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT};
+        if (protected_peers < max_protected_peers && nodestate->pindexBestKnownBlock->nChainWork >= m_chainman.ActiveChain().Tip()->nChainWork && !nodestate->m_chain_sync.m_protect) {
             LogDebug(BCLog::NET, "Protecting outbound peer=%d from eviction\n", pfrom.GetId());
             nodestate->m_chain_sync.m_protect = true;
-            ++m_outbound_peers_with_protect_from_disconnect;
+            ++protected_peers;
         }
     }
 }
@@ -3979,16 +4060,17 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         if (greatest_common_version >= WTXID_RELAY_VERSION && m_txreconciliation) {
             // Per BIP-330, we announce txreconciliation support if:
             // - protocol version per the peer's VERSION message supports WTXID_RELAY;
-            // - transaction relay is supported per the peer's VERSION message
-            // - this is not a block-relay-only connection and not a feeler
-            // - this is not an addr fetch connection;
-            // - we are not in -blocksonly mode.
+            // - transaction relay is supported per the peer's VERSION message;
+            // - this is an outbound reconciliation connection, or an inbound one. Inbound peers
+            //   only take a reconciliation slot once they complete the handshake (see VERACK),
+            //   so the offer does not depend on how many slots are left.
             const auto* tx_relay = peer.GetTxRelay();
+            const bool offer_reconciliation{pfrom.IsOutboundReconciliationConn() || pfrom.IsInboundConn()};
             if (tx_relay && WITH_LOCK(tx_relay->m_bloom_filter_mutex, return tx_relay->m_relay_txs) &&
-                !pfrom.IsAddrFetchConn() && !m_opts.ignore_incoming_txs) {
+                offer_reconciliation) {
                 const uint64_t recon_salt = m_txreconciliation->PreRegisterPeer(pfrom.GetId());
                 MakeAndPushMessage(pfrom, NetMsgType::SENDTXRCNCL,
-                                   TXRECONCILIATION_VERSION, recon_salt);
+                                   node::TXRECONCILIATION_VERSION, recon_salt);
             }
         }
 
@@ -3997,9 +4079,6 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             // MakeAndPushFeature(pfrom, NetMsgFeature::FOO, uint32_t{1});
         }
 
-        // If we have too many tx-relaying inbound peers, attempt to evict an existing one.
-        // Only if this fails, disconnect this peer.
-        if (MaybeDisconnectForTxRelayCapacity(pfrom, msg_type, /*protect_peer=*/pfrom.GetId())) return;
         MakeAndPushMessage(pfrom, NetMsgType::VERACK);
 
         // Potentially mark this peer as a preferred download peer.
@@ -4139,8 +4218,35 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                 // we should forget about the reconciliation state here if this wasn't followed
                 // by WTXIDRELAY (since WTXIDRELAY can't be announced later).
                 m_txreconciliation->ForgetPeer(pfrom.GetId());
+
+                // For outbound reconciliation peers, we disconnect if they did not negotiate reconciliation.
+                if (pfrom.IsOutboundReconciliationConn()) {
+                    LogDebug(BCLog::NET, "reconciliation was not negotiated, %s", pfrom.DisconnectMsg());
+                    pfrom.fDisconnect = true;
+                }
+            } else if (pfrom.IsOutboundReconciliationConn()) {
+                // Only start scheduling reconciliations once the handshake is complete
+                m_txreconciliation->EnqueuePeer(pfrom.GetId());
+            } else if (pfrom.IsInboundConn()) {
+                // Inbound peers only take a reconciliation slot now that the handshake is
+                // complete, so that a peer cannot hold one by stalling it. If there are no
+                // slots left, we try to evict one of the peers holding them. Reconciliation
+                // is already negotiated and that cannot be undone, so if none can be evicted
+                // we disconnect this peer.
+                if (m_inbound_reconciliation_peers >= MaxInboundReconciliationPeers() && !EvictInboundReconciliationPeer()) {
+                    LogDebug(BCLog::NET, "no inbound reconciliation slots left, %s", pfrom.DisconnectMsg());
+                    pfrom.fDisconnect = true;
+                } else {
+                    ++m_inbound_reconciliation_peers;
+                    peer.m_has_inbound_reconciliation_slot = true;
+                }
             }
         }
+
+        // If we have too many tx-relaying inbound peers, attempt to evict an existing one.
+        // Only if this fails, disconnect this peer. Skip this if we are already disconnecting
+        // the peer because there was no reconciliation slot for it.
+        if (!pfrom.fDisconnect && MaybeDisconnectForTxRelayCapacity(pfrom, msg_type, /*protect_peer=*/pfrom.GetId())) return;
 
         {
             LOCK2(::cs_main, m_tx_download_mutex);
@@ -4295,22 +4401,26 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         uint64_t remote_salt;
         vRecv >> peer_txreconcl_version >> remote_salt;
 
-        const ReconciliationRegisterResult result = m_txreconciliation->RegisterPeer(pfrom.GetId(), pfrom.IsInboundConn(),
-                                                                                     peer_txreconcl_version, remote_salt);
-        switch (result) {
-        case ReconciliationRegisterResult::NOT_FOUND:
-            LogDebug(BCLog::NET, "Ignore unexpected txreconciliation signal from peer=%d\n", pfrom.GetId());
-            break;
-        case ReconciliationRegisterResult::SUCCESS:
-            break;
-        case ReconciliationRegisterResult::ALREADY_REGISTERED:
-            LogDebug(BCLog::NET, "txreconciliation protocol violation (sendtxrcncl received from already registered peer), %s", pfrom.DisconnectMsg());
-            pfrom.fDisconnect = true;
-            return;
-        case ReconciliationRegisterResult::PROTOCOL_VIOLATION:
-            LogDebug(BCLog::NET, "txreconciliation protocol violation, %s", pfrom.DisconnectMsg());
-            pfrom.fDisconnect = true;
-            return;
+        const auto result = m_txreconciliation->RegisterPeer(pfrom.GetId(), pfrom.IsInboundConn(), peer_txreconcl_version, remote_salt);
+        if (!result) {
+            switch (result.error()) {
+            case node::ReconciliationError::NOT_FOUND:
+                LogDebug(BCLog::NET, "Ignore unexpected txreconciliation signal from peer=%d\n", pfrom.GetId());
+                break;
+            case node::ReconciliationError::ALREADY_REGISTERED:
+                LogDebug(BCLog::NET, "txreconciliation protocol violation (sendtxrcncl received from already registered peer), %s", pfrom.DisconnectMsg());
+                pfrom.fDisconnect = true;
+                return;
+            case node::ReconciliationError::PROTOCOL_VIOLATION:
+                LogDebug(BCLog::NET, "txreconciliation protocol violation, %s", pfrom.DisconnectMsg());
+                pfrom.fDisconnect = true;
+                return;
+            case node::ReconciliationError::WRONG_PHASE:
+            case node::ReconciliationError::WRONG_ROLE:
+            case node::ReconciliationError::FULL_RECON_SET:
+            case node::ReconciliationError::SHORTID_COLLISION:
+                break; // Not returned by RegisterPeer
+            }
         }
         return;
     }
@@ -4397,6 +4507,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                 if (!seen_hashes.insert(inv.hash).second) continue;
                 const GenTxid gtxid = ToGenTxid(inv);
                 AddKnownTx(peer, inv.hash);
+                if (m_txreconciliation && gtxid.IsWtxid()) m_txreconciliation->TryRemovingFromSet(pfrom.GetId(), std::get<Wtxid>(gtxid));
 
                 if (!m_chainman.IsInitialBlockDownload()) {
                     const bool fAlreadyHave{m_txdownloadman.AddTxAnnouncement(pfrom.GetId(), gtxid, current_time)};
@@ -4723,6 +4834,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
         const uint256& hash = peer.m_wtxid_relay ? wtxid.ToUint256() : txid.ToUint256();
         AddKnownTx(peer, hash);
+        if (m_txreconciliation) m_txreconciliation->TryRemovingFromSet(pfrom.GetId(), wtxid);
 
         if (m_tx_for_private_broadcast.MarkResolved(ptx)) {
             LogDebug(BCLog::PRIVBROADCAST, "Received our privately broadcast transaction (txid=%s) from the "
@@ -5355,6 +5467,127 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         return;
     }
 
+    // Disconnect peers sending reconciliation messages if we don't have reconciliation enabled.
+    // Peers that never registered are caught by the handlers below (NOT_FOUND).
+    if (!m_txreconciliation && (msg_type == NetMsgType::REQTXRCNCL || msg_type == NetMsgType::SKETCH ||
+        msg_type == NetMsgType::REQSKETCHEXT || msg_type == NetMsgType::RECONCILDIFF)) {
+        LogDebug(BCLog::NET, "%s received, but we don't have reconciliation enabled, %s", msg_type, pfrom.DisconnectMsg());
+        pfrom.fDisconnect = true;
+        return;
+    }
+
+    if (msg_type == NetMsgType::REQTXRCNCL) {
+        uint16_t peer_recon_set_size, peer_q;
+        vRecv >> peer_recon_set_size >> peer_q;
+        if (const auto result = m_txreconciliation->HandleReconciliationRequest(pfrom.GetId(), peer_recon_set_size, peer_q); !result) {
+            switch (result.error()) {
+            case node::ReconciliationError::NOT_FOUND:
+                LogDebug(BCLog::NET, "Peer is requesting reconciliation but never registered, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_PHASE:
+                LogDebug(BCLog::NET, "Peer is requesting reconciliation out of order, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_ROLE:
+                LogDebug(BCLog::NET, "Peer is requesting reconciliation but we are the initiator, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::PROTOCOL_VIOLATION:
+            case node::ReconciliationError::ALREADY_REGISTERED:
+            case node::ReconciliationError::FULL_RECON_SET:
+            case node::ReconciliationError::SHORTID_COLLISION:
+                break; // Not returned by HandleReconciliationRequest
+            }
+            pfrom.fDisconnect = true;
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::SKETCH) {
+        std::vector<uint8_t> skdata;
+        vRecv >> skdata;
+
+        const auto result = m_txreconciliation->HandleSketch(pfrom.GetId(), skdata);
+        if (result) {
+            MakeAndPushMessage(pfrom, NetMsgType::RECONCILDIFF, result->m_succeeded, result->m_txs_to_request);
+            AnnounceReconciliationTxs(result->m_txs_to_announce, pfrom, peer);
+        } else {
+            // Disconnect peers that send reconciliation sketch violating the protocol.
+            switch (result.error()) {
+            case node::ReconciliationError::NOT_FOUND:
+                LogDebug(BCLog::NET, "Peer is sending a sketch but never registered, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_PHASE:
+                LogDebug(BCLog::NET, "Peer is sending a sketch out of order, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_ROLE:
+                LogDebug(BCLog::NET, "Peer is sending a sketch but we are the responder, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::PROTOCOL_VIOLATION:
+                LogDebug(BCLog::NET, "Peer is sending a malformed sketch, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::ALREADY_REGISTERED:
+            case node::ReconciliationError::FULL_RECON_SET:
+            case node::ReconciliationError::SHORTID_COLLISION:
+                break; // Not returned by HandleSketch
+            }
+            pfrom.fDisconnect = true;
+            return;
+        }
+        return;
+    }
+
+    // We don't support sketch extensions: a failed initial decode falls back to announcing the
+    // whole set, and we never request one ourselves.
+    if (msg_type == NetMsgType::REQSKETCHEXT) {
+        LogDebug(BCLog::NET, "Peer is requesting a sketch extension, which we don't support, %s", pfrom.DisconnectMsg());
+        pfrom.fDisconnect = true;
+        return;
+    }
+
+    // Among transactions requested by short ID here, we should send only those transactions
+    // sketched (stored in local set snapshot), because otherwise we would leak privacy (mempool content).
+    if (msg_type == NetMsgType::RECONCILDIFF) {
+        uint8_t recon_result;
+        std::vector<uint32_t> ask_shortids;
+        vRecv >> recon_result >> ask_shortids;
+
+        // BIP330: the success field is interpreted as a boolean and MUST have a
+        // value of either 1 or 0.
+        if (recon_result > 1) {
+            LogDebug(BCLog::NET, "Peer is finalizing reconciliation with an invalid success field, %s", pfrom.DisconnectMsg());
+            pfrom.fDisconnect = true;
+            return;
+        }
+
+        const auto result = m_txreconciliation->HandleReconcilDiff(pfrom.GetId(), recon_result != 0, ask_shortids);
+        if (result) {
+            AnnounceReconciliationTxs(*result, pfrom, peer);
+        } else {
+            // Disconnect peers that send reconciliation finalization violating the protocol.
+            switch (result.error()) {
+            case node::ReconciliationError::NOT_FOUND:
+                LogDebug(BCLog::NET, "Peer is finalizing reconciliation but never registered, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_PHASE:
+                LogDebug(BCLog::NET, "Peer is finalizing reconciliation out of order, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::WRONG_ROLE:
+                LogDebug(BCLog::NET, "Peer is finalizing reconciliation but we are the initiator, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::PROTOCOL_VIOLATION:
+                // The specific violation is logged where it is detected.
+                LogDebug(BCLog::NET, "Peer violated the reconciliation protocol while finalizing, %s", pfrom.DisconnectMsg());
+                break;
+            case node::ReconciliationError::ALREADY_REGISTERED:
+            case node::ReconciliationError::FULL_RECON_SET:
+            case node::ReconciliationError::SHORTID_COLLISION:
+                break; // Not returned by HandleReconcilDiff
+            }
+            pfrom.fDisconnect = true;
+            return;
+        }
+        return;
+    }
+
     // Ignore unknown message types for extensibility
     LogDebug(BCLog::NET, "Unknown message type \"%s\" from peer=%d", SanitizeString(msg_type), pfrom.GetId());
     return;
@@ -5402,6 +5635,40 @@ bool PeerManagerImpl::MaybeDiscourageAndDisconnect(CNode& pnode, Peer& peer)
     LogDebug(BCLog::NET, "Disconnecting and discouraging peer %d!\n", peer.m_id);
     if (m_banman) m_banman->Discourage(pnode.addr);
     pnode.fDisconnect = true;
+    return true;
+}
+
+bool PeerManagerImpl::EvictInboundReconciliationPeer()
+{
+    std::set<NodeId> slot_holders;
+    {
+        LOCK(m_peer_mutex);
+        for (const auto& [id, peer] : m_peer_map) {
+            if (peer->m_has_inbound_reconciliation_slot) slot_holders.insert(id);
+        }
+    }
+    // Like inbound eviction, never pick peers with the noban permission
+    m_connman.ForEachNode([&](const CNode* node) {
+        if (node->HasPermission(NetPermissionFlags::NoBan)) slot_holders.erase(node->GetId());
+    });
+
+    // Peers that have stopped reconciling go first. If there are none, select a peer as we do
+    // when making room for a new inbound connection.
+    std::optional<NodeId> evicted{m_txreconciliation->GetStalestInboundPeer(slot_holders, GetTime<std::chrono::microseconds>())};
+    if (evicted) {
+        m_connman.ForNode(*evicted, [](CNode* node) {
+            LogDebug(BCLog::NET, "evicting stale inbound reconciliation peer, %s", node->DisconnectMsg());
+            node->fDisconnect = true;
+            return true;
+        });
+    } else {
+        evicted = m_connman.EvictInboundPeerAmong(slot_holders);
+    }
+    if (!evicted) return false;
+
+    // Release the slot now, rather than when the peer is finalized
+    const PeerRef peer{GetPeerRef(*evicted)};
+    if (peer && peer->m_has_inbound_reconciliation_slot.exchange(false)) --m_inbound_reconciliation_peers;
     return true;
 }
 
@@ -5869,6 +6136,101 @@ void PeerManagerImpl::MaybeSendFeefilter(CNode& pto, Peer& peer, std::chrono::mi
     }
 }
 
+void PeerManagerImpl::AnnounceTxs(CNode& node, const Peer& peer, Peer::TxRelay& tx_relay,
+                                  std::vector<CTransactionRef> txs, bool from_post_reconciliation,
+                                  std::vector<CInv>& invs)
+{
+    LOCK(tx_relay.m_bloom_filter_mutex);
+
+    // We don't reconcile while in IBD, so transactions added to a reconciliation
+    // set then would sit there unannounced, and mined ones would linger in it.
+    // Fan out until we are synced instead.
+    const bool reconcile_with_peer{!from_post_reconciliation && m_txreconciliation && !m_chainman.IsInitialBlockDownload() &&
+                                   m_txreconciliation->IsPeerRegistered(node.GetId())};
+
+    invs.reserve(std::min<size_t>(MAX_INV_SZ, invs.size() + txs.size()));
+    for (auto& tx : txs) {
+        // `TxRelay::m_tx_inventory_known_filter` contains either txids or wtxids
+        // depending on whether our peer supports wtxid-relay. Therefore, first
+        // construct the inv and then use its hash for the filter check.
+        const auto inv = peer.m_wtxid_relay ?
+                             CInv{MSG_WTX, tx->GetWitnessHash().ToUint256()} :
+                             CInv{MSG_TX, tx->GetHash().ToUint256()};
+        // Check if not in the filter already
+        if (tx_relay.m_tx_inventory_known_filter.contains(inv.hash)) {
+            continue;
+        }
+        if (tx_relay.m_bloom_filter && !tx_relay.m_bloom_filter->IsRelevantAndUpdate(*tx)) continue;
+
+        auto add_to_inv_vec = [&](const CInv& inv) EXCLUSIVE_LOCKS_REQUIRED(tx_relay.m_tx_inventory_mutex) {
+            invs.push_back(inv);
+            if (invs.size() == MAX_INV_SZ) {
+                MakeAndPushMessage(node, NetMsgType::INV, invs);
+                invs.clear();
+            }
+            tx_relay.m_tx_inventory_known_filter.insert(inv.hash);
+        };
+
+        if (reconcile_with_peer) {
+            Assume(inv.IsMsgWtx());
+            // Try to add the transaction to the reconciliation set
+            const auto result = m_txreconciliation->AddToSet(node.GetId(), Wtxid::FromUint256(inv.hash));
+            if (result) continue;
+
+            // If adding fails due to a collision, fanout the colliding transaction too
+            if (result.error().m_reason == node::ReconciliationError::SHORTID_COLLISION) {
+                Assume(m_txreconciliation->TryRemovingFromSet(node.GetId(), result.error().GetCollision()));
+                add_to_inv_vec(CInv(MSG_WTX, result.error().GetCollision().ToUint256()));
+            }
+        }
+        // Send, also when adding to the reconciliation set failed
+        add_to_inv_vec(inv);
+    }
+}
+
+void PeerManagerImpl::AnnounceReconciliationTxs(std::vector<Wtxid> remote_missing_wtxids, CNode& node, Peer& peer)
+{
+    if (remote_missing_wtxids.empty()) return;
+    // We are announcing to a peer we just reconciled with, so it relays transactions.
+    auto tx_relay = peer.GetTxRelay();
+    Assume(tx_relay);
+
+    // Reconciliation is only negotiated with wtxid-relay peers, so we always
+    // identify and announce transactions by their wtxid here.
+    Assume(peer.m_wtxid_relay);
+
+    // Topologically and fee-rate sort the inventory we send for privacy and priority reasons.
+    // (sorted from higher priority to lowest, skipping low fee)
+    const CFeeRate filterrate{tx_relay->m_fee_filter_received.load()};
+
+    std::vector<CInv> remote_missing_invs;
+    {
+        LOCK(tx_relay->m_tx_inventory_mutex);
+
+        auto inv_tx = [&]() {
+            std::vector<CTransactionRef> res;
+
+            LOCK(m_mempool.cs);
+            auto txiters = m_mempool.ExtractBestByMiningScoreWithTopology(remote_missing_wtxids, remote_missing_wtxids.size());
+            res.reserve(txiters.size());
+            for (auto txiter : txiters) {
+                if (txiter->GetFee() < filterrate.GetFee(txiter->GetTxSize())) {
+                    continue; // higher feerate CPFP txs may follow, so just skip, don't stop
+                }
+                res.push_back(txiter->GetSharedTx());
+            }
+            return res;
+        }();
+
+        // Anything left is the result of the reconciliation, and needs to be announced.
+        AnnounceTxs(node, peer, *tx_relay, std::move(inv_tx), /*from_post_reconciliation=*/true,
+                    remote_missing_invs);
+    }
+
+    // Announce the last batch, if any.
+    if (!remote_missing_invs.empty()) MakeAndPushMessage(node, NetMsgType::INV, remote_missing_invs);
+}
+
 bool PeerManagerImpl::RejectIncomingTxs(const CNode& peer) const
 {
     // block-relay-only peers may never send txs to us
@@ -6099,6 +6461,14 @@ bool PeerManagerImpl::SendMessages(CNode& node)
     MaybeSendSendHeaders(node, peer);
 
     ProcessInvBacklog(now);
+
+    // We must look into the reconciliation queue first. Since the queue applies to all peers,
+    // this peer might block other reconciliation if we don't make this call regularly and
+    // unconditionally.
+    bool reconcile = false;
+    if (m_txreconciliation && !m_chainman.IsInitialBlockDownload()) {
+        reconcile = m_txreconciliation->IsPeerNextToReconcileWith(node.GetId(), current_time);
+    }
 
     {
         LOCK(cs_main);
@@ -6398,32 +6768,34 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                         return res;
                     }();
 
-                    LOCK(tx_relay->m_bloom_filter_mutex);
-                    vInv.reserve(std::min<size_t>(MAX_INV_SZ, vInv.size() + inv_tx.size()));
-                    for (auto& tx : inv_tx) {
-                        // `TxRelay::m_tx_inventory_known_filter` contains either txids or wtxids
-                        // depending on whether our peer supports wtxid-relay. Therefore, first
-                        // construct the inv and then use its hash for the filter check.
-                        const auto inv = peer.m_wtxid_relay ?
-                                             CInv{MSG_WTX, tx->GetWitnessHash().ToUint256()} :
-                                             CInv{MSG_TX, tx->GetHash().ToUint256()};
-                        // Check if not in the filter already
-                        if (tx_relay->m_tx_inventory_known_filter.contains(inv.hash)) {
-                            continue;
-                        }
-                        if (tx_relay->m_bloom_filter && !tx_relay->m_bloom_filter->IsRelevantAndUpdate(*tx)) continue;
-                        // Send
-                        vInv.push_back(inv);
-                        if (vInv.size() == MAX_INV_SZ) {
-                            MakeAndPushMessage(node, NetMsgType::INV, vInv);
-                            vInv.clear();
-                        }
-                        tx_relay->m_tx_inventory_known_filter.insert(inv.hash);
-                    }
+                    AnnounceTxs(node, peer, *tx_relay, std::move(inv_tx), /*from_post_reconciliation=*/false, vInv);
                 }
         }
         if (!vInv.empty())
             MakeAndPushMessage(node, NetMsgType::INV, vInv);
+
+        //
+        // Message: reconciliation response
+        //
+        if (m_txreconciliation) {
+            std::vector<uint8_t> skdata;
+            if (m_txreconciliation->ShouldRespondToReconciliationRequest(node.GetId(), skdata)) {
+                // It's perfectly valid to send an empty sketch, because we use this behavior
+                // to trigger early reconciliation termination when it won't help anyway:
+                // - we have no transactions for the peer
+                // - the peer has no transactions for us
+                MakeAndPushMessage(node, NetMsgType::SKETCH, skdata);
+            }
+        }
+
+        //
+        // Message: reconciliation request
+        //
+        if (reconcile) {
+            if (const auto params{m_txreconciliation->InitiateReconciliationRequest(node.GetId())}) {
+                MakeAndPushMessage(node, NetMsgType::REQTXRCNCL, params->m_set_size, params->m_q);
+            }
+        }
 
         // Detect whether we're stalling
         auto stalling_timeout = m_block_stalling_timeout.load();

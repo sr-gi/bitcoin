@@ -106,6 +106,13 @@ static constexpr auto FEELER_SLEEP_WINDOW{1s};
 /** Frequency to attempt extra connections to reachable networks we're not connected to yet **/
 static constexpr auto EXTRA_NETWORK_PEER_INTERVAL{5min};
 
+/** Average delay before trying again to fill an outbound reconciliation slot. It starts at the
+ *  minimum and doubles with each attempt up to the maximum (the rate of feeler connections), and
+ *  goes back to the minimum once a slot is filled. Peers that don't negotiate reconciliation are
+ *  disconnected, so this limits the connection churn while few peers support it. */
+static constexpr std::chrono::microseconds MIN_RECONCILIATION_RETRY_DELAY{1s};
+static constexpr std::chrono::microseconds MAX_RECONCILIATION_RETRY_DELAY{FEELER_INTERVAL};
+
 /** Used to pass flags to the Bind() function */
 enum BindFlags {
     BF_NONE         = 0,
@@ -1713,7 +1720,7 @@ std::pair<size_t, bool> CConnman::SocketSendData(CNode& node) const
  *   to forge.  In order to partition a node the attacker must be
  *   simultaneously better at all of them than honest peers.
  */
-bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer)
+std::optional<NodeId> CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer, const std::set<NodeId>* only_among)
 {
     AssertLockNotHeld(m_nodes_mutex);
 
@@ -1728,6 +1735,9 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
                 continue;
             }
             if (evict_tx_relay_peer_only && !node->m_relays_txs) {
+                continue;
+            }
+            if (only_among && !only_among->contains(node->GetId())) {
                 continue;
             }
             NodeEvictionCandidate candidate{
@@ -1751,7 +1761,7 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
     }
     const std::optional<NodeId> node_id_to_evict = SelectNodeToEvict(std::move(vEvictionCandidates));
     if (!node_id_to_evict) {
-        return false;
+        return std::nullopt;
     }
     LOCK(m_nodes_mutex);
     for (CNode* pnode : m_nodes) {
@@ -1764,10 +1774,10 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
                 pnode->ConnectedThroughNetwork(),
                 TicksSinceEpoch<std::chrono::seconds>(pnode->m_connected));
             pnode->fDisconnect = true;
-            return true;
+            return node_id_to_evict;
         }
     }
-    return false;
+    return std::nullopt;
 }
 
 void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
@@ -1926,6 +1936,9 @@ bool CConnman::AddConnection(const std::string& address, ConnectionType conn_typ
         break;
     case ConnectionType::OUTBOUND_FULL_RELAY:
         max_connections = m_max_outbound_full_relay;
+        break;
+    case ConnectionType::OUTBOUND_RECONCILIATION:
+        max_connections = m_max_outbound_reconciliation;
         break;
     case ConnectionType::BLOCK_RELAY:
         max_connections = m_max_outbound_block_relay;
@@ -2582,9 +2595,14 @@ bool CConnman::EvictTxPeerIfFull(std::optional<NodeId> protect_peer)
         }
     }
     if (tx_inbound_peers > m_max_inbound_full_relay) {
-        return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/true, protect_peer);
+        return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/true, protect_peer).has_value();
     }
     return true;
+}
+
+std::optional<NodeId> CConnman::EvictInboundPeerAmong(const std::set<NodeId>& peers)
+{
+    return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/false, /*protect_peer=*/std::nullopt, &peers);
 }
 
 std::unordered_set<Network> CConnman::GetReachableEmptyNetworks() const
@@ -2669,6 +2687,10 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
     auto next_feeler = start + rng.rand_exp_duration(FEELER_INTERVAL);
     auto next_extra_block_relay = start + rng.rand_exp_duration(EXTRA_BLOCK_RELAY_ONLY_PEER_INTERVAL);
     auto next_extra_network_peer{start + rng.rand_exp_duration(EXTRA_NETWORK_PEER_INTERVAL)};
+    // Outbound reconciliation slots are retried with an increasing delay, see MIN_RECONCILIATION_RETRY_DELAY.
+    auto next_reconciliation_attempt{start};
+    auto reconciliation_retry_delay{MIN_RECONCILIATION_RETRY_DELAY};
+    int prev_connected_reconciliation_peers{0};
     const bool dnsseed = gArgs.GetBoolArg("-dnsseed", DEFAULT_DNSSEED);
     bool add_fixed_seeds = gArgs.GetBoolArg("-fixedseeds", DEFAULT_FIXEDSEEDS);
     const bool use_seednodes{!gArgs.GetArgs("-seednode").empty()};
@@ -2753,6 +2775,8 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
 
         // Only connect out to one peer per ipv4/ipv6 network group (/16 for IPv4).
         int nOutboundFullRelay = 0;
+        int nOutboundReconciliation = 0;
+        int connected_reconciliation_peers = 0;
         int nOutboundBlockRelay = 0;
         int outbound_privacy_network_peers = 0;
         std::set<std::vector<unsigned char>> outbound_ipv46_peer_netgroups;
@@ -2761,6 +2785,12 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
             LOCK(m_nodes_mutex);
             for (const CNode* pnode : m_nodes) {
                 if (pnode->IsFullOutboundConn()) nOutboundFullRelay++;
+                if (pnode->IsOutboundReconciliationConn()) {
+                    nOutboundReconciliation++;
+                    // Peers that did not negotiate reconciliation are marked for disconnection
+                    // before their handshake completes, so count only those that did.
+                    if (pnode->fSuccessfullyConnected && !pnode->fDisconnect) ++connected_reconciliation_peers;
+                }
                 if (pnode->IsBlockOnlyConn()) nOutboundBlockRelay++;
 
                 // Make sure our persistent outbound slots to ipv4/ipv6 peers belong to different netgroups.
@@ -2777,6 +2807,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                         break;
                     case ConnectionType::MANUAL:
                     case ConnectionType::OUTBOUND_FULL_RELAY:
+                    case ConnectionType::OUTBOUND_RECONCILIATION:
                     case ConnectionType::BLOCK_RELAY:
                         const CAddress address{pnode->addr};
                         if (address.IsTor() || address.IsI2P() || address.IsCJDNS()) {
@@ -2804,6 +2835,12 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
 
         ConnectionType conn_type = ConnectionType::OUTBOUND_FULL_RELAY;
         auto now = GetTime<std::chrono::microseconds>();
+        // A reconciliation slot was filled since the last iteration. Stop backing off.
+        if (connected_reconciliation_peers > prev_connected_reconciliation_peers) {
+            reconciliation_retry_delay = MIN_RECONCILIATION_RETRY_DELAY;
+            next_reconciliation_attempt = now;
+        }
+        prev_connected_reconciliation_peers = connected_reconciliation_peers;
         bool anchor = false;
         bool fFeeler = false;
         std::optional<Network> preferred_net;
@@ -2871,6 +2908,13 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
             // so low that less than MAX_OUTBOUND_FULL_RELAY_CONNECTIONS are made,
             // to prevent interactions with otherwise protected outbound peers.
             next_extra_network_peer = now + rng.rand_exp_duration(EXTRA_NETWORK_PEER_INTERVAL);
+        } else if (nOutboundReconciliation < m_max_outbound_reconciliation && now > next_reconciliation_attempt) {
+            // Reconciliation connections go last so that, if these slots cannot be filled (e.g. few
+            // reachable peers support reconciliation), they don't starve the connections above.
+            // Back off between attempts, to limit the connection churn while they remain unfilled.
+            conn_type = ConnectionType::OUTBOUND_RECONCILIATION;
+            next_reconciliation_attempt = now + rng.rand_exp_duration(reconciliation_retry_delay);
+            reconciliation_retry_delay = std::min(reconciliation_retry_delay * 2, MAX_RECONCILIATION_RETRY_DELAY);
         } else {
             // skip to next iteration of while loop
             continue;
