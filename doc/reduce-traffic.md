@@ -4,10 +4,12 @@ Reduce Traffic
 Some node operators need to deal with bandwidth caps imposed by their ISPs.
 
 By default, Bitcoin Core allows up to 200 connections to different peers, 11 of
-which are outbound. You can therefore, have at most 189 inbound connections, half of
-which can only be taken up by low-traffic block-relay-only peers.
+which are outbound (15 with `-txreconciliation`). You can therefore, have at
+most 189 inbound connections (185 with `-txreconciliation`), half of which can
+only be taken up by low-traffic block-relay-only peers.
 Of the 11 outbound peers, there can be 8 full-relay connections, 2
 block-relay-only ones and occasionally 1 short-lived feeler or an extra block-relay-only connection.
+`-txreconciliation` adds 4 reconciliation connections.
 
 The default settings can result in relatively significant traffic consumption.
 
@@ -30,7 +32,7 @@ calculating the target.
 ## 2. Disable "listening" (`-listen=0`)
 
 Disabling listening will result in fewer nodes connected (remember the maximum of 11
-outbound peers). Fewer nodes will result in less traffic usage as you are relaying
+outbound peers, or 15 with `-txreconciliation`). Fewer nodes will result in less traffic usage as you are relaying
 blocks and transactions to fewer nodes.
 
 ## 3. Reduce maximum connections (`-maxconnections=<num>`)
