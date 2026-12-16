@@ -826,8 +826,12 @@ private:
     }
     /** Announce transactions to a peer, or add them to its reconciliation set if we reconcile with it. */
     void AnnounceTxs(CNode& node, const Peer& peer, Peer::TxRelay& tx_relay,
-                     std::vector<CTransactionRef> txs, std::vector<CInv>& invs)
+                     std::vector<CTransactionRef> txs, bool from_post_reconciliation,
+                     std::vector<CInv>& invs)
         EXCLUSIVE_LOCKS_REQUIRED(tx_relay.m_tx_inventory_mutex, !tx_relay.m_bloom_filter_mutex);
+
+    /** Immediately announce transactions to a given peer via INV message(s). Used to send transaction after reconciliation */
+    [[maybe_unused]] void AnnounceReconciliationTxs(std::vector<Wtxid> remote_missing_wtxids, CNode& node, Peer& peer);
 
     /** Send a version message to a peer */
     void PushNodeVersion(CNode& pnode, const Peer& peer);
@@ -6002,14 +6006,15 @@ void PeerManagerImpl::MaybeSendFeefilter(CNode& pto, Peer& peer, std::chrono::mi
 }
 
 void PeerManagerImpl::AnnounceTxs(CNode& node, const Peer& peer, Peer::TxRelay& tx_relay,
-                                  std::vector<CTransactionRef> txs, std::vector<CInv>& invs)
+                                  std::vector<CTransactionRef> txs, bool from_post_reconciliation,
+                                  std::vector<CInv>& invs)
 {
     LOCK(tx_relay.m_bloom_filter_mutex);
 
     // We don't reconcile while in IBD, so transactions added to a reconciliation
     // set then would sit there unannounced, and mined ones would linger in it.
     // Fan out until we are synced instead.
-    const bool reconcile_with_peer{m_txreconciliation && !m_chainman.IsInitialBlockDownload() &&
+    const bool reconcile_with_peer{!from_post_reconciliation && m_txreconciliation && !m_chainman.IsInitialBlockDownload() &&
                                    m_txreconciliation->IsPeerRegistered(node.GetId())};
 
     invs.reserve(std::min<size_t>(MAX_INV_SZ, invs.size() + txs.size()));
@@ -6052,6 +6057,47 @@ void PeerManagerImpl::AnnounceTxs(CNode& node, const Peer& peer, Peer::TxRelay& 
         // Send, also when adding to the reconciliation set failed
         add_to_inv_vec(inv);
     }
+}
+
+void PeerManagerImpl::AnnounceReconciliationTxs(std::vector<Wtxid> remote_missing_wtxids, CNode& node, Peer& peer)
+{
+    if (remote_missing_wtxids.empty()) return;
+    // We are announcing to a peer we just reconciled with, so it relays transactions.
+    auto tx_relay = peer.GetTxRelay();
+    Assume(tx_relay);
+
+    // Reconciliation is only negotiated with wtxid-relay peers, so we always
+    // identify and announce transactions by their wtxid here.
+    Assume(peer.m_wtxid_relay);
+
+    // Topologically and fee-rate sort the inventory we send for privacy and priority reasons.
+    // (sorted from higher priority to lowest, skipping low fee)
+    const CFeeRate filterrate{tx_relay->m_fee_filter_received.load()};
+
+    std::vector<CTransactionRef> txs;
+    {
+        // We only serve transactions that were in the mempool up to the last time we trickled for
+        // this peer (time when they were added to the reconciliation set). In the rare case that
+        // something got evicted from the mempool and re-submitted again, skip it
+        const uint64_t last_inv_sequence{WITH_LOCK(tx_relay->m_tx_inventory_mutex, return tx_relay->m_last_inv_sequence)};
+        LOCK(m_mempool.cs);
+        for (auto txiter : m_mempool.ExtractBestByMiningScoreWithTopology(remote_missing_wtxids, remote_missing_wtxids.size())) {
+            if (txiter->GetSequence() >= last_inv_sequence) continue;
+            // Higher feerate CPFP txs may follow, so just skip, don't stop
+            if (txiter->GetFee() < filterrate.GetFee(txiter->GetTxSize())) continue;
+            txs.push_back(txiter->GetSharedTx());
+        }
+    }
+
+    std::vector<CInv> remote_missing_invs;
+    {
+        LOCK(tx_relay->m_tx_inventory_mutex);
+        // Anything left is the result of the reconciliation, and needs to be announced.
+        AnnounceTxs(node, peer, *tx_relay, std::move(txs), /*from_post_reconciliation=*/true, remote_missing_invs);
+    }
+
+    // Announce the last batch, if any.
+    if (!remote_missing_invs.empty()) MakeAndPushMessage(node, NetMsgType::INV, remote_missing_invs);
 }
 
 bool PeerManagerImpl::RejectIncomingTxs(const CNode& peer) const
@@ -6591,7 +6637,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                         return res;
                     }();
 
-                    AnnounceTxs(node, peer, *tx_relay, std::move(inv_tx), vInv);
+                    AnnounceTxs(node, peer, *tx_relay, std::move(inv_tx), /*from_post_reconciliation=*/false, vInv);
                 }
         }
         if (!vInv.empty())
