@@ -16,6 +16,7 @@
 #include <util/expected.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -37,6 +38,15 @@ inline const HashWriter RECON_SALT_HASHER = TaggedHash(RECON_STATIC_SALT);
  * InvToSendBucket in net_processing.cpp) allows about 1540 transactions between two rounds.
  */
 inline constexpr size_t MAX_RECONSET_SIZE = 2000;
+
+/**
+ * How often we initiate a reconciliation with each peer. Requests to different peers are spread
+ * evenly over this interval.
+ * Transactions mostly reach us through fanout connections, and reconciliation picks up the rest.
+ * Reconciling more often would add a constant bandwidth overhead for little gain, whereas
+ * reconciling less often would delay the transactions that only arrive this way.
+ */
+inline constexpr std::chrono::microseconds RECON_REQUEST_INTERVAL{30s};
 
 /**
  * Salt (specified by BIP-330) constructed from contributions from both peers. It is used
@@ -111,6 +121,9 @@ public:
      */
     std::deque<NodeId> m_queue GUARDED_BY(m_txreconciliation_mutex);
 
+    /** Make reconciliation requests periodically to make reconciliations efficient. */
+    std::chrono::microseconds m_next_recon_request GUARDED_BY(m_txreconciliation_mutex){0};
+
     explicit TxReconciliationTrackerImpl(uint32_t recon_version) : m_recon_version(recon_version) {}
 
     void PreRegisterPeer(NodeId peer_id, uint64_t local_salt) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
@@ -131,6 +144,13 @@ public:
 
 private:
     TxReconciliationState* GetRegisteredPeerState(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(m_txreconciliation_mutex);
+
+    /**
+     * Schedules a reconciliation request with the next outbound peer in our reconciliation queue.
+     * The next time depends on the number of peers on our queue, so we can reconcile with all of them
+     * once every RECON_REQUEST_INTERVAL.
+     */
+    void ScheduleNextReconRequest(std::chrono::microseconds now) EXCLUSIVE_LOCKS_REQUIRED(m_txreconciliation_mutex);
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_IMPL_H
