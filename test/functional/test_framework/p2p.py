@@ -108,6 +108,8 @@ P2P_SERVICES = NODE_NETWORK | NODE_WITNESS
 P2P_SUBVERSION = "/python-p2p-tester:0.0.3/"
 # Value for relay that this test framework sends in its `version` message
 P2P_VERSION_RELAY = 1
+# The salt that this test framework sends in its `sendtxrcncl` message
+P2P_TXRECONCILIATION_SALT = 2
 # Delay after receiving a tx inv before requesting transactions from non-preferred peers, in seconds
 NONPREF_PEER_TX_DELAY = 2
 # Delay for requesting transactions via txids if we have wtxid-relaying peers, in seconds
@@ -466,7 +468,7 @@ class P2PInterface(P2PConnection):
 
     Individual testcases should subclass this and override the on_* methods
     if they want to alter message handling behaviour."""
-    def __init__(self, support_addrv2=False, wtxidrelay=True):
+    def __init__(self, support_addrv2=False, wtxidrelay=True, support_txrcncl=False):
         super().__init__()
 
         # Track number of messages of each type received.
@@ -485,6 +487,7 @@ class P2PInterface(P2PConnection):
         self.nServices = 0
 
         self.support_addrv2 = support_addrv2
+        self.support_txrcncl = support_txrcncl
 
         # If the peer supports wtxid-relay
         self.wtxidrelay = wtxidrelay
@@ -598,6 +601,11 @@ class P2PInterface(P2PConnection):
             self.send_without_ping(msg_wtxidrelay())
         if self.support_addrv2:
             self.send_without_ping(msg_sendaddrv2())
+        if self.support_txrcncl:
+            sendtxrcncl_msg = msg_sendtxrcncl()
+            sendtxrcncl_msg.version = 1
+            sendtxrcncl_msg.salt = P2P_TXRECONCILIATION_SALT
+            self.send_without_ping(sendtxrcncl_msg)
         self.send_without_ping(msg_verack())
         self.nServices = message.nServices
         self.relay = message.relay
