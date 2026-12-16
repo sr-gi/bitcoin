@@ -94,6 +94,25 @@ struct TxReconciliationRelaySetup : public TestingSetup {
         m_node.peerman->InitiateTxBroadcastToAll(tx->GetWitnessHash());
     }
 
+    /** Have the peer send us a message, and process it. */
+    void ReceiveMsg(CNode& peer, CSerializedNetMsg&& msg) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex)
+    {
+        // Nothing drains what we send to the peer here, and messages are not processed while its
+        // send buffer is full
+        m_connman.FlushSendBuffer(peer);
+        peer.fPauseSend = false;
+        m_connman.ReceiveMsgFrom(peer, std::move(msg));
+        m_connman.ProcessMessagesOnce(peer);
+    }
+
+    /** Have the peer request reconciliation, and send it our sketch. */
+    void SendSketch(CNode& peer) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex)
+    {
+        ReceiveMsg(peer, NetMsg::Make(NetMsgType::REQTXRCNCL, /*set_size=*/uint16_t{1}, /*q=*/uint16_t{0}));
+        m_node.peerman->SendMessages(peer);
+        m_connman.FlushSendBuffer(peer);
+    }
+
     /** Put n random transactions in the mempool and let the node get to announcing them to the peer. */
     std::vector<CTransactionRef> AnnounceNewTxs(CNode& peer, size_t n, FakeNodeClock& clock) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex)
     {
@@ -433,6 +452,12 @@ BOOST_AUTO_TEST_CASE(TryRemovingFromSetTest)
     BOOST_REQUIRE_EQUAL(error.m_reason, ReconciliationError::SHORTID_COLLISION);
     BOOST_REQUIRE_EQUAL(*error.m_collision, wtxid);
 
+    // A transaction we already sent a sketch of cannot be removed: it stays part of the round
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size=*/1, Q_FORMATTED).has_value());
+    BOOST_REQUIRE(tracker.RespondToReconciliationRequest(peer_id0).has_value());
+    BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
+    BOOST_REQUIRE(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/false, /*remote_missing_short_ids=*/{}).value() == std::vector{wtxid});
+
     // Removing fails once the peer is forgotten
     tracker.ForgetPeer(peer_id0);
     BOOST_REQUIRE(!tracker.TryRemovingFromSet(peer_id0, wtxid));
@@ -484,6 +509,46 @@ BOOST_FIXTURE_TEST_CASE(AnnounceTxsDuringIBD, TxReconciliationRelaySetup)
     }};
     AnnounceNewTxs(recon, 1, clock);
     BOOST_CHECK_EQUAL(invs_sent, 1);
+}
+
+// A transaction that leaves the mempool and is resubmitted is a new mempool entry: we do not serve
+// it until it has gone through a regular announcement pass, so we do not announce it before that.
+BOOST_FIXTURE_TEST_CASE(ResubmittedTxDuringRound, TxReconciliationRelaySetup)
+{
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    FakeNodeClock clock{};
+    CNode& recon{AddReconciliationPeer(0)};
+
+    int invs_sent{0}, txs_sent{0};
+    DebugLogHelper inv_counter{"sending inv (", [&](const std::string* s) { if (s) ++invs_sent; return false; }};
+    DebugLogHelper tx_counter{"sending tx (", [&](const std::string* s) { if (s) ++txs_sent; return false; }};
+    const auto resubmit = [&](const CTransactionRef& tx) {
+        WITH_LOCK(m_node.mempool->cs, m_node.mempool->removeRecursive(*tx, MemPoolRemovalReason::EXPIRY));
+        SubmitTx(tx);
+    };
+    // A failed round makes us announce everything we sketched
+    const auto finalize_as_failed = [&]() EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        ReceiveMsg(recon, NetMsg::Make(NetMsgType::RECONCILDIFF, /*success=*/uint8_t{0}, std::vector<uint32_t>{}));
+    };
+
+    // We send the peer a sketch with our transaction, which is then resubmitted. The round is
+    // finalized before a regular announcement pass, so the transaction is not announced.
+    const auto tx{AnnounceNewTxs(recon, 1, clock).front()};
+    SendSketch(recon);
+    resubmit(tx);
+    finalize_as_failed();
+    BOOST_CHECK_EQUAL(invs_sent, 0);
+
+    // The regular pass adds it to the set again. This time a pass also comes between the
+    // resubmission and the end of the round, so the transaction is announced in it, and served.
+    AnnounceNewTxs(recon, 0, clock);
+    SendSketch(recon);
+    resubmit(tx);
+    AnnounceNewTxs(recon, 0, clock);
+    finalize_as_failed();
+    BOOST_CHECK_EQUAL(invs_sent, 1);
+    ReceiveMsg(recon, NetMsg::Make(NetMsgType::GETDATA, std::vector<CInv>{CInv{MSG_WTX, tx->GetWitnessHash().ToUint256()}}));
+    BOOST_CHECK_EQUAL(txs_sent, 1);
 }
 
 BOOST_AUTO_TEST_CASE(InitiateReconciliationRequestTest)
@@ -761,6 +826,141 @@ BOOST_AUTO_TEST_CASE(HandleSketchOverMaxCapacityTest)
     result = handle_sketch(MAX_SKETCH_CAPACITY + 50);
     BOOST_REQUIRE(!result.m_succeeded);
     BOOST_REQUIRE(result.m_txs_to_request.empty());
+}
+
+// A peer can only ask for short ids it learned from the sketch we sent, so it cannot ask for more
+// of them than the capacity of that sketch.
+BOOST_AUTO_TEST_CASE(HandleReconcilDiffBoundsShortIDsTest)
+{
+    TxReconciliationTrackerImpl tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    const uint64_t local_salt{2}, remote_salt{1};
+    const TxReconciliationState state{StateForSalts(local_salt, remote_salt)};
+
+    AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/true, local_salt, remote_salt);
+    const auto added_txs{AddTxsToReconSet(tracker, peer_id0, 10, m_rng)};
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size=*/10, Q_FORMATTED).has_value());
+    const size_t sketch_capacity{tracker.RespondToReconciliationRequest(peer_id0).value().size() / BYTES_PER_SKETCH_CAPACITY};
+    BOOST_REQUIRE(sketch_capacity > 1);
+
+    // Requesting more short ids than the capacity of the sketch we sent is a protocol violation
+    const uint32_t short_id{state.ComputeShortID(added_txs[0])};
+    BOOST_CHECK_EQUAL(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/true, std::vector<uint32_t>(sketch_capacity + 1, short_id)).error(),
+                      ReconciliationError::PROTOCOL_VIOLATION);
+
+    // Within the bound, a repeated short id is only announced once
+    const auto announced{tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/true, std::vector<uint32_t>(sketch_capacity, short_id)).value()};
+    BOOST_CHECK(announced == std::vector<Wtxid>{added_txs[0]});
+}
+
+// If we sent an empty sketch (one of the sets was empty), the peer cannot have decoded anything
+BOOST_AUTO_TEST_CASE(HandleReconcilDiffEmptySketchTest)
+{
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/true);
+    const auto added_txs{AddTxsToReconSet(tracker, peer_id0, 10, m_rng)};
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size=*/0, Q_FORMATTED).has_value());
+    BOOST_REQUIRE(tracker.RespondToReconciliationRequest(peer_id0).value().empty());
+
+    // So claiming success, or asking for a transaction, is a protocol violation
+    BOOST_CHECK_EQUAL(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/true, /*remote_missing_short_ids=*/{}).error(),
+                      ReconciliationError::PROTOCOL_VIOLATION);
+    BOOST_CHECK_EQUAL(tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/false, /*remote_missing_short_ids=*/{1}).error(),
+                      ReconciliationError::PROTOCOL_VIOLATION);
+
+    // The peer is expected to report a failure, on which we announce everything we had for it
+    const auto announced{tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/false, /*remote_missing_short_ids=*/{}).value()};
+    BOOST_CHECK(std::ranges::is_permutation(announced, added_txs));
+}
+
+BOOST_AUTO_TEST_CASE(HandleReconcilDiffBasicFlowTest)
+{
+    TxReconciliationTracker tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    const auto handle_diff = [&] { return tracker.HandleReconcilDiff(peer_id0, /*recon_result=*/false, /*remote_missing_short_ids=*/{}); };
+    const auto handle_diff_error = [&] { return handle_diff().error(); };
+
+    // We cannot handle a diff from a peer that is not registered, or just pre-registered
+    BOOST_REQUIRE_EQUAL(handle_diff_error(), ReconciliationError::NOT_FOUND);
+    tracker.PreRegisterPeer(peer_id0);
+    BOOST_REQUIRE_EQUAL(handle_diff_error(), ReconciliationError::NOT_FOUND);
+
+    // Nor before we have responded to a request from it
+    BOOST_REQUIRE(tracker.RegisterPeer(peer_id0, /*is_peer_inbound=*/true, TXRECONCILIATION_VERSION, REMOTE_SALT).has_value());
+    BOOST_REQUIRE_EQUAL(handle_diff_error(), ReconciliationError::WRONG_PHASE);
+    BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, /*peer_recon_set_size=*/10, Q_FORMATTED).has_value());
+    BOOST_REQUIRE_EQUAL(handle_diff_error(), ReconciliationError::WRONG_PHASE);
+    BOOST_REQUIRE(tracker.RespondToReconciliationRequest(peer_id0).has_value());
+    BOOST_REQUIRE(handle_diff().has_value());
+
+    // Handling the diff completes the round, so a second one is out of place
+    BOOST_REQUIRE_EQUAL(handle_diff_error(), ReconciliationError::WRONG_PHASE);
+
+    // Outbound peers cannot send us diffs, since we are the initiator
+    tracker.ForgetPeer(peer_id0);
+    AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/false);
+    BOOST_REQUIRE_EQUAL(handle_diff_error(), ReconciliationError::WRONG_ROLE);
+
+    // We cannot handle a diff from a forgotten peer
+    tracker.ForgetPeer(peer_id0);
+    BOOST_REQUIRE_EQUAL(handle_diff_error(), ReconciliationError::NOT_FOUND);
+}
+
+BOOST_AUTO_TEST_CASE(HandleReconcilDiffTest)
+{
+    TxReconciliationTrackerImpl tracker(TXRECONCILIATION_VERSION);
+    NodeId peer_id0 = 0;
+    FastRandomContext frc{/*fDeterministic=*/true};
+    // Fixed salts, so that we can compute the short ids the tracker uses
+    const uint64_t local_salt{1}, remote_salt{2};
+    const TxReconciliationState state{StateForSalts(local_salt, remote_salt)};
+    AddRegisteredPeer(tracker, peer_id0, /*is_peer_inbound=*/true, local_salt, remote_salt);
+
+    // Add n transactions to our set for the peer (which are returned), and take it through a
+    // request claiming the given set size and our response to it
+    const auto respond_to_request = [&](size_t n, uint16_t peer_set_size) {
+        const auto txs{AddTxsToReconSet(tracker, peer_id0, n, frc)};
+        BOOST_REQUIRE(tracker.HandleReconciliationRequest(peer_id0, peer_set_size, Q_FORMATTED).has_value());
+        BOOST_REQUIRE(tracker.RespondToReconciliationRequest(peer_id0).has_value());
+        return txs;
+    };
+    const auto handle_diff = [&](bool recon_result, const std::vector<uint32_t>& short_ids) {
+        return tracker.HandleReconcilDiff(peer_id0, recon_result, short_ids).value();
+    };
+
+    // If neither side has transactions, there is nothing to announce
+    respond_to_request(0, /*peer_set_size=*/0);
+    BOOST_REQUIRE(handle_diff(/*recon_result=*/false, {}).empty());
+
+    // If the round fails, we announce every transaction we had for the peer
+    auto our_txs{respond_to_request(20, /*peer_set_size=*/0)};
+    BOOST_REQUIRE(std::ranges::is_permutation(handle_diff(/*recon_result=*/false, {}), our_txs));
+
+    // If it succeeds, we announce the ones the peer asks for
+    our_txs = respond_to_request(20, /*peer_set_size=*/1);
+    std::vector<Wtxid> asked_txs;
+    std::vector<uint32_t> asked_short_ids;
+    for (size_t i = 0; i < our_txs.size(); i += 2) {
+        asked_txs.push_back(our_txs[i]);
+        asked_short_ids.push_back(state.ComputeShortID(our_txs[i]));
+    }
+    BOOST_REQUIRE(std::ranges::is_permutation(handle_diff(/*recon_result=*/true, asked_short_ids), asked_txs));
+
+    // Transactions added after we sent the sketch are not part of the round: they are not
+    // announced, even if asked for, but kept for the next round
+    respond_to_request(20, /*peer_set_size=*/1);
+    const auto late_txs{AddTxsToReconSet(tracker, peer_id0, 5, frc)};
+    BOOST_REQUIRE(handle_diff(/*recon_result=*/true, {state.ComputeShortID(late_txs[0])}).empty());
+    respond_to_request(0, /*peer_set_size=*/1);
+    BOOST_REQUIRE(std::ranges::is_permutation(handle_diff(/*recon_result=*/false, {}), late_txs));
+
+    // A transaction that is part of the round being finalized is not added again for the next one
+    our_txs = respond_to_request(20, /*peer_set_size=*/1);
+    BOOST_REQUIRE(tracker.AddToSet(peer_id0, our_txs[0]).has_value());
+    BOOST_REQUIRE(std::ranges::is_permutation(handle_diff(/*recon_result=*/false, {}), our_txs));
+    respond_to_request(0, /*peer_set_size=*/1);
+    BOOST_REQUIRE(handle_diff(/*recon_result=*/false, {}).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

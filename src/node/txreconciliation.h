@@ -134,7 +134,8 @@ public:
 
     /**
      * Before Step 2, we might want to remove a wtxid from the reconciliation set, for example if
-     * the peer just announced the transaction to us. Returns whether the wtxid was removed.
+     * the peer just announced the transaction to us. Returns whether the wtxid was removed. A
+     * transaction we already sent a sketch of stays part of that round.
      */
     bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid);
 
@@ -168,6 +169,14 @@ public:
      * whether reconciliation succeeded or failed.
      */
     util::Expected<HandleSketchResult, ReconciliationError> HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata);
+
+    /**
+     * Step 4. Process the finalization of a round the peer initiated. Returns the transactions
+     * to announce: all the ones we sketched if the round failed, or the ones the peer asked for
+     * by short ID if it succeeded.
+     * Returns an error if the peer violates the protocol.
+     */
+    util::Expected<std::vector<Wtxid>, ReconciliationError> HandleReconcilDiff(NodeId peer_id, bool recon_result, const std::vector<uint32_t>& remote_missing_short_ids);
 };
 } // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_H

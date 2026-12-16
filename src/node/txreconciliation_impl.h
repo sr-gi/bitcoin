@@ -133,6 +133,18 @@ public:
      */
 
     /**
+     * Transactions we sent the peer a sketch of, stored to resolve reconciliation once we finalize.
+     * Anything received after the sketch is sent is stored in the set and moved to the next round.
+     */
+    std::map<uint32_t, Wtxid> m_local_set_snapshot;
+
+    /**
+     * Capacity of the sketch we sent, which bounds how many transactions the peer can ask for when
+     * finalizing the round (0 if we sent an empty sketch).
+     */
+    uint32_t m_capacity_snapshot{0};
+
+    /**
      * The value transmitted from the peer with a reconciliation requests is stored here until
      * we respond to that request with a sketch.
      */
@@ -153,8 +165,8 @@ public:
      */
     uint32_t ComputeShortID(const Wtxid& wtxid) const;
 
-    /** The transaction in the reconciliation set with the given short ID, if any. */
-    std::optional<Wtxid> FindByShortID(uint32_t short_id) const;
+    /** The transaction with the given short ID, if any, in the reconciliation set or in its snapshot. */
+    std::optional<Wtxid> FindByShortID(uint32_t short_id, bool from_snapshot) const;
 
     /** Remove a transaction from the local set. Returns whether it was there. */
     bool RemoveFromLocalSet(const Wtxid& wtxid);
@@ -172,9 +184,20 @@ public:
     Minisketch ComputeSketch(uint32_t capacity) const;
 
     /**
-     * Get all the transactions we have stored for this peer.
+     * Once we sent a sketch as the responder, move the sketched set to the snapshot, remembering
+     * the capacity used. The peer's finalization is resolved against the snapshot, while
+     * transactions arriving in the meantime go to the regular set, to be used in the next round.
      */
-    std::vector<Wtxid> GetAllTransactions() const;
+    void SnapshotLocalSet(uint32_t sketch_capacity);
+
+    /** Clears the peer's reconciliation state once a round is over. */
+    void Clear();
+
+    /**
+     * Get all the transactions we have stored for this peer, either from the local set
+     * or the snapshot, depending on the provided flag.
+     */
+    std::vector<Wtxid> GetAllTransactions(bool from_snapshot) const;
 
     /**
      * When during reconciliation we find a set difference successfully (by combining sketches),
@@ -182,6 +205,12 @@ public:
      * For those missing on our side, we may only find short IDs.
      */
     std::pair<std::vector<uint32_t>, std::vector<Wtxid>> GetRelevantIDsFromShortIDs(const std::vector<uint64_t>& diff) const;
+
+    /**
+     * After a reconciliation round passed, transactions missing by our peer are known by short ID.
+     * Look up their full wtxid locally to announce them to the peer.
+     */
+    std::vector<Wtxid> GetWtxidsFromShortIDs(const std::vector<uint32_t>& remote_missing_short_ids) const;
 
 private:
     /** Hasher used to compute salted short IDs, which are necessary for transaction reconciliations. */
@@ -242,6 +271,9 @@ public:
     std::optional<std::vector<uint8_t>> RespondToReconciliationRequest(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
     util::Expected<HandleSketchResult, ReconciliationError> HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata) EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
+
+    util::Expected<std::vector<Wtxid>, ReconciliationError> HandleReconcilDiff(NodeId peer_id, bool recon_result, const std::vector<uint32_t>& remote_missing_short_ids)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_txreconciliation_mutex);
 
 private:
     TxReconciliationState* GetRegisteredPeerState(NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(m_txreconciliation_mutex);

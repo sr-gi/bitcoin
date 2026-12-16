@@ -18,8 +18,10 @@
 #include <cmath>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -34,10 +36,11 @@ uint32_t TxReconciliationState::ComputeShortID(const Wtxid& wtxid) const
     return short_txid;
 }
 
-std::optional<Wtxid> TxReconciliationState::FindByShortID(uint32_t short_id) const
+std::optional<Wtxid> TxReconciliationState::FindByShortID(uint32_t short_id, bool from_snapshot) const
 {
-    const auto iter = m_local_set.find(short_id);
-    if (iter == m_local_set.end()) return std::nullopt;
+    const auto& set{from_snapshot ? m_local_set_snapshot : m_local_set};
+    const auto iter = set.find(short_id);
+    if (iter == set.end()) return std::nullopt;
     return iter->second;
 }
 
@@ -77,10 +80,29 @@ Minisketch TxReconciliationState::ComputeSketch(uint32_t capacity) const
     return sketch;
 }
 
-std::vector<Wtxid> TxReconciliationState::GetAllTransactions() const
+void TxReconciliationState::SnapshotLocalSet(uint32_t sketch_capacity)
+{
+    Assume(!m_we_initiate);
+    Assume(m_local_set_snapshot.empty());
+    m_capacity_snapshot = sketch_capacity;
+    m_local_set_snapshot = std::exchange(m_local_set, {});
+}
+
+void TxReconciliationState::Clear()
+{
+    // As the initiator, the round is completed as soon as the sketch is received, so nothing can
+    // have been added to the set meanwhile. As the responder, the set holds transactions received
+    // after we sent our sketch (which were snapshotted), so it must be kept for the next round.
+    if (m_we_initiate) m_local_set.clear();
+    m_local_set_snapshot.clear();
+    m_capacity_snapshot = 0;
+    m_phase = ReconciliationPhase::NONE;
+}
+
+std::vector<Wtxid> TxReconciliationState::GetAllTransactions(bool from_snapshot) const
 {
     std::vector<Wtxid> txs;
-    for (const auto& [_, wtxid] : m_local_set) txs.push_back(wtxid);
+    for (const auto& [_, wtxid] : from_snapshot ? m_local_set_snapshot : m_local_set) txs.push_back(wtxid);
     return txs;
 }
 
@@ -102,6 +124,20 @@ std::pair<std::vector<uint32_t>, std::vector<Wtxid>> TxReconciliationState::GetR
     }
 
     return {std::move(local_missing), std::move(remote_missing)};
+}
+
+std::vector<Wtxid> TxReconciliationState::GetWtxidsFromShortIDs(const std::vector<uint32_t>& remote_missing_short_ids) const
+{
+    std::vector<Wtxid> remote_missing;
+    // Deduplicate short ids, as our set has no collisions
+    std::set<uint32_t> unique_short_ids{remote_missing_short_ids.begin(), remote_missing_short_ids.end()};
+    for (const auto& missing_short_id : unique_short_ids) {
+        const auto local_tx = m_local_set_snapshot.find(missing_short_id);
+        if (local_tx != m_local_set_snapshot.end()) {
+            remote_missing.push_back(local_tx->second);
+        }
+    }
+    return remote_missing;
 }
 
 TxReconciliationState* TxReconciliationTrackerImpl::GetRegisteredPeerState(NodeId peer_id)
@@ -239,7 +275,14 @@ util::Expected<void, AddToSetError> TxReconciliationTrackerImpl::AddToSet(NodeId
     if (!peer_state) return util::Unexpected{AddToSetError{ReconciliationError::NOT_FOUND}};
 
     const uint32_t short_id{peer_state->ComputeShortID(wtxid)};
-    if (const auto existing_wtxid{peer_state->FindByShortID(short_id)}) {
+
+    // Bypass a transaction that is relayed again while the round it is part of is being finalized
+    if (peer_state->FindByShortID(short_id, /*from_snapshot=*/true) == wtxid) {
+        LogDebug(BCLog::TXRECONCILIATION, "%s is already being reconciled with peer=%d. Bypassing.", wtxid.ToString(), peer_id);
+        return {};
+    }
+
+    if (const auto existing_wtxid{peer_state->FindByShortID(short_id, /*from_snapshot=*/false)}) {
         // Bypass if the wtxid is already in the set
         if (*existing_wtxid == wtxid) {
             LogDebug(BCLog::TXRECONCILIATION, "%s already in reconciliation set for peer=%d. Bypassing.", wtxid.ToString(), peer_id);
@@ -364,6 +407,7 @@ std::optional<std::vector<uint8_t>> TxReconciliationTrackerImpl::RespondToReconc
     }
 
     peer_state->m_phase = ReconciliationPhase::RESPONDED;
+    peer_state->SnapshotLocalSet(sketch_capacity);
 
     LogDebug(BCLog::TXRECONCILIATION, "Responding with a sketch to reconciliation initiated by peer=%d: sending sketch of capacity=%i.",
         peer_id, sketch_capacity);
@@ -401,7 +445,7 @@ util::Expected<HandleSketchResult, ReconciliationError> TxReconciliationTrackerI
     // 2. our local set is empty, so there is no local sketch to merge.
     if (remote_sketch_capacity == 0 || peer_state->m_local_set.empty()) {
         // Announce all transactions we have.
-        txs_to_announce = peer_state->GetAllTransactions();
+        txs_to_announce = peer_state->GetAllTransactions(/*from_snapshot=*/false);
         LogDebug(BCLog::TXRECONCILIATION, "Reconciliation we initiated with peer=%d terminated due to empty sketch. " /* Continued */
                                           "Announcing all %i transactions from the local set.", peer_id, txs_to_announce.size());
     } else {
@@ -420,17 +464,64 @@ util::Expected<HandleSketchResult, ReconciliationError> TxReconciliationTrackerI
         } else {
             // The difference was larger than the sketch could decode. Announce all transactions
             // we have; once we report the failure, the peer announces all of theirs too.
-            txs_to_announce = peer_state->GetAllTransactions();
+            txs_to_announce = peer_state->GetAllTransactions(/*from_snapshot=*/false);
             LogDebug(BCLog::TXRECONCILIATION, "Reconciliation we initiated with peer=%d has failed, announcing all %i transactions from the local set.",
                 peer_id, txs_to_announce.size());
         }
     }
 
     // Update local reconciliation state for the peer.
-    peer_state->m_local_set.clear();
-    peer_state->m_phase = ReconciliationPhase::NONE;
+    peer_state->Clear();
 
     return HandleSketchResult{std::move(txs_to_request), std::move(txs_to_announce), result};
+}
+
+util::Expected<std::vector<Wtxid>, ReconciliationError> TxReconciliationTrackerImpl::HandleReconcilDiff(NodeId peer_id, bool recon_result, const std::vector<uint32_t>& remote_missing_short_ids)
+{
+    AssertLockNotHeld(m_txreconciliation_mutex);
+    LOCK(m_txreconciliation_mutex);
+
+    auto peer_state = GetRegisteredPeerState(peer_id);
+    if (!peer_state) return util::Unexpected{ReconciliationError::NOT_FOUND};
+    if (peer_state->m_we_initiate) return util::Unexpected{ReconciliationError::WRONG_ROLE};
+
+    // Check that reconciliation is in the right phase.
+    if (peer_state->m_phase != ReconciliationPhase::RESPONDED) return util::Unexpected{ReconciliationError::WRONG_PHASE};
+
+    if (recon_result && peer_state->m_capacity_snapshot == 0) {
+        // In this case, the peer is supposed to terminate the reconciliation with a failure.
+        LogDebug(BCLog::TXRECONCILIATION, "Peer=%d violated the protocol by claiming a successful reconciliation after we sent an empty sketch.", peer_id);
+        return util::Unexpected{ReconciliationError::PROTOCOL_VIOLATION};
+    }
+
+    // A peer can only ask for short ids it learned by decoding the sketch we sent it, and a
+    // successful decode yields at most as many elements as that sketch had capacity for. We
+    // can bound the number of short ids requested by the peer based on the capacity we used
+    // for the sketch we sent it.
+    if (remote_missing_short_ids.size() > peer_state->m_capacity_snapshot) {
+        LogDebug(BCLog::TXRECONCILIATION, "Peer=%d violated the protocol by requesting %i short ids, more than the %i our sketch could have yielded.",
+            peer_id, remote_missing_short_ids.size(), peer_state->m_capacity_snapshot);
+        return util::Unexpected{ReconciliationError::PROTOCOL_VIOLATION};
+    }
+
+    // The transactions we sketched for the peer are stored in the snapshot, so we operate over it here.
+    std::vector<Wtxid> remote_missing;
+    // Identify missing transactions based on the reconciliation result sent by the peer.
+    if (recon_result) {
+        remote_missing = peer_state->GetWtxidsFromShortIDs(remote_missing_short_ids);
+    } else {
+        // Reconciliation fails if the peer couldn't decode our sketch, or if either side had no
+        // transactions. Either way, announce everything we sketched.
+        remote_missing = peer_state->GetAllTransactions(/*from_snapshot=*/true);
+    }
+
+    // Update local reconciliation state for the peer.
+    peer_state->Clear();
+
+    LogDebug(BCLog::TXRECONCILIATION, "Finalizing reconciliation initiated by peer=%d with result=%i, announcing %i txs (requested by shortID).",
+        peer_id, recon_result, remote_missing.size());
+
+    return remote_missing;
 }
 
 TxReconciliationTracker::TxReconciliationTracker(uint32_t recon_version) : m_impl{std::make_unique<TxReconciliationTrackerImpl>(recon_version)} {}
@@ -497,5 +588,10 @@ std::optional<std::vector<uint8_t>> TxReconciliationTracker::RespondToReconcilia
 util::Expected<HandleSketchResult, ReconciliationError> TxReconciliationTracker::HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata)
 {
     return m_impl->HandleSketch(peer_id, skdata);
+}
+
+util::Expected<std::vector<Wtxid>, ReconciliationError> TxReconciliationTracker::HandleReconcilDiff(NodeId peer_id, bool recon_result, const std::vector<uint32_t>& remote_missing_short_ids)
+{
+    return m_impl->HandleReconcilDiff(peer_id, recon_result, remote_missing_short_ids);
 }
 } // namespace node
