@@ -31,6 +31,14 @@ enum class ConnectionType {
      */
     OUTBOUND_FULL_RELAY,
 
+    /**
+     * These are connections that we use to exchange transactions via
+     * reconciliation (BIP-330) instead of fanout. Similarly to
+     * OUTBOUND_FULL_RELAY, there is no restriction on what is relayed. If
+     * reconciliation is enabled in our node, we automatically attempt to open
+     * MAX_OUTBOUND_RECONCILIATION_CONNECTIONS using addresses from our AddrMan.
+     */
+    OUTBOUND_RECONCILIATION,
 
     /**
      * We open manual connections to addresses that users explicitly requested

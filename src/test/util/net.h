@@ -47,6 +47,8 @@ struct ConnmanTestMsg : public CConnman {
         m_peer_connect_timeout = timeout;
     }
 
+    int GetMaxOutboundReconciliation() const { return m_max_outbound_reconciliation; }
+
     void ResetAddrCache();
     void ResetMaxOutboundCycle();
     /// Reset the internal state.
@@ -143,6 +145,7 @@ inline constexpr NetPermissionFlags ALL_NET_PERMISSION_FLAGS[]{
 inline constexpr ConnectionType ALL_CONNECTION_TYPES[]{
     ConnectionType::INBOUND,
     ConnectionType::OUTBOUND_FULL_RELAY,
+    ConnectionType::OUTBOUND_RECONCILIATION,
     ConnectionType::MANUAL,
     ConnectionType::FEELER,
     ConnectionType::BLOCK_RELAY,

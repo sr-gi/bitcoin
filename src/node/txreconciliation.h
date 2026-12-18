@@ -5,55 +5,80 @@
 #ifndef BITCOIN_NODE_TXRECONCILIATION_H
 #define BITCOIN_NODE_TXRECONCILIATION_H
 
-#include <net.h>
-#include <sync.h>
+#include <net_types.h>
+#include <primitives/transaction_identifier.h>
+#include <util/expected.h>
 #include <util/not_null.h>
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
-#include <tuple>
+#include <optional>
+#include <set>
+#include <vector>
+
+namespace node {
+class TxReconciliationTrackerImpl;
 
 /** Supported transaction reconciliation protocol version */
 inline constexpr uint32_t TXRECONCILIATION_VERSION{1};
 
-enum class ReconciliationRegisterResult {
+enum class ReconciliationError
+{
     NOT_FOUND,
-    SUCCESS,
     ALREADY_REGISTERED,
+    WRONG_PHASE,
+    WRONG_ROLE,
+    FULL_RECON_SET,
+    SHORTID_COLLISION,
     PROTOCOL_VIOLATION,
+};
+
+struct AddToSetError {
+    ReconciliationError m_reason;
+    std::optional<Wtxid> m_collision{};
+};
+
+struct HandleSketchResult {
+    std::vector<uint32_t> m_txs_to_request;
+    std::vector<Wtxid> m_txs_to_announce;
+    bool m_succeeded;
+};
+
+/** The parameters of a reconciliation request (REQTXRCNCL). */
+struct ReconciliationRequestParams {
+    /** Size of our reconciliation set for the peer. */
+    uint16_t m_set_size;
+    /** Our q coefficient, formatted as an integer for transmission. */
+    uint16_t m_q;
 };
 
 /**
  * Transaction reconciliation is a way for nodes to efficiently announce transactions.
- * This object keeps track of all txreconciliation-related communications with the peers.
+ * This class keeps track of all txreconciliation-related communications with the peers.
  * The high-level protocol is:
- * 0.  Txreconciliation protocol handshake.
+ * 0.  txreconciliation protocol handshake.
  * 1.  Once we receive a new transaction, add it to the set instead of announcing immediately.
  * 2.  At regular intervals, a txreconciliation initiator requests a sketch from a peer, where a
  *     sketch is a compressed representation of short form IDs of the transactions in their set.
  * 3.  Once the initiator received a sketch from the peer, the initiator computes a local sketch,
  *     and combines the two sketches to attempt finding the difference in *sets*.
  * 4a. If the difference was not larger than estimated, see SUCCESS below.
- * 4b. If the difference was larger than estimated, initial txreconciliation fails. The initiator
- *     requests a larger sketch via an extension round (allowed only once).
- *     - If extension succeeds (a larger sketch is sufficient), see SUCCESS below.
- *     - If extension fails (a larger sketch is insufficient), see FAILURE below.
+ * 4b. If the difference was larger than estimated, see FAILURE below. We never request or serve
+ *     a sketch extension: a failure falls back to announcing everything.
  *
- * SUCCESS. The initiator knows full symmetrical difference and can request what the initiator is
- *          missing and announce to the peer what the peer is missing.
+ * SUCCESS. The initiator knows the full symmetrical difference and can request what the initiator
+ *          is missing and announce to the peer what the peer is missing.
  *
  * FAILURE. The initiator notifies the peer about the failure and announces all transactions from
  *          the corresponding set. Once the peer received the failure notification, the peer
  *          announces all transactions from their set.
 
- * This is a modification of the Erlay protocol (https://arxiv.org/abs/1905.10518) with two
- * changes (sketch extensions instead of bisections, and an extra INV exchange round), both
- * are motivated in BIP-330.
+ * This is a modification of the Erlay protocol (https://arxiv.org/abs/1905.10518) with an extra
+ * INV exchange round (motivated in BIP-330), and with no bisection or sketch extension.
  */
-class TxReconciliationTracker
-{
-private:
-    class Impl;
-    const util::NotNullUniquePtr<Impl> m_impl;
+class TxReconciliationTracker {
+    const util::NotNullUniquePtr<TxReconciliationTrackerImpl> m_impl;
 
 public:
     explicit TxReconciliationTracker(uint32_t recon_version);
@@ -71,9 +96,29 @@ public:
     /**
      * Step 0. Once the peer agreed to reconcile txs with us, generate the state required to track
      * ongoing reconciliations. Must be called only after pre-registering the peer and only once.
+     * Returns an error if the registering process fails for any reason.
      */
-    ReconciliationRegisterResult RegisterPeer(NodeId peer_id, bool is_peer_inbound,
-                                              uint32_t peer_recon_version, uint64_t remote_salt);
+    util::Expected<void, ReconciliationError> RegisterPeer(NodeId peer_id, bool is_peer_inbound, uint32_t peer_recon_version, uint64_t remote_salt);
+
+    /** Check if a peer is registered to reconcile transactions with us. */
+    bool IsPeerRegistered(NodeId peer_id) const;
+
+    /**
+     * Step 0. Add a registered outbound peer to the queue of peers we initiate reconciliations
+     * with. Must be called only once the connection is fully established (after VERACK):
+     * peers are scheduled from SendMessages, which skips peers that have not completed the
+     * handshake, so a queued pre-VERACK peer would block the queue for every other peer.
+     * Returns whether the peer was queued (false if not registered, inbound, or already queued).
+     */
+    bool EnqueuePeer(NodeId peer_id);
+
+    /**
+     * Returns whether it's time to initiate reconciliation (Step 2) with a given peer, based on the
+     * time passed since the last reconciliation and the reconciliation queue. The peer's turn is
+     * taken even if its previous round is still pending: the shared timer is then not rescheduled, so
+     * the next peer doesn't have to wait, and InitiateReconciliationRequest won't start a new round.
+     */
+    bool IsPeerNextToReconcileWith(NodeId peer_id, std::chrono::microseconds now);
 
     /**
      * Attempts to forget txreconciliation-related state of the peer (if we previously stored any).
@@ -82,9 +127,71 @@ public:
     void ForgetPeer(NodeId peer_id);
 
     /**
-     * Check if a peer is registered to reconcile transactions with us.
+     * Among the given peers, find the inbound one that has gone the longest without completing a
+     * reconciliation round (or since it registered, if it has completed none), as long as that
+     * is more than INBOUND_RECON_STALE_TIMEOUT.
      */
-    bool IsPeerRegistered(NodeId peer_id) const;
-};
+    std::optional<NodeId> GetStalestInboundPeer(const std::set<NodeId>& peers, std::chrono::microseconds now) const;
 
+    /**
+     * Step 1. Add a to-be-announced transaction to the local reconciliation set of the target peer
+     * so that it can be reconciled later.
+     * Returns an error if the wtxid cannot be added to the set.
+     */
+    util::Expected<void, AddToSetError> AddToSet(NodeId peer_id, const Wtxid& wtxid);
+
+    /**
+     * Before Step 2, we might want to remove a wtxid from the reconciliation set, for example if
+     * the peer just announced the transaction to us. Returns whether the wtxid was removed. A
+     * transaction we already sent a sketch of stays part of that round.
+     */
+    bool TryRemovingFromSet(NodeId peer_id, const Wtxid& wtxid);
+
+    /**
+     * Remove transactions from every peer's reconciliation set, for example once they have left our
+     * mempool and can no longer be served. Transactions we already sent a sketch of stay part of
+     * that round: whether they can be announced is checked when it is finalized.
+     */
+    void RemoveFromSets(const std::vector<Wtxid>& wtxids);
+
+    /**
+     * Step 2. Unless the peer hasn't finished a previous reconciliation round, this function will
+     * return the details of our local state, which should be communicated to the peer so that they
+     * better know what we need:
+     * - size of our reconciliation set for the peer
+     * - our q-coefficient with the peer, formatted to be transmitted as integer value
+     */
+    util::Expected<ReconciliationRequestParams, ReconciliationError> InitiateReconciliationRequest(NodeId peer_id);
+
+    /**
+     * Step 2. Record a reconciliation request with parameters to respond when its time.
+     * If peer violates the protocol, returns an error so we can disconnect.
+     */
+    util::Expected<void, ReconciliationError> HandleReconciliationRequest(NodeId peer_id, uint16_t peer_recon_set_size, uint16_t peer_q);
+
+    /**
+     * Step 2. Once it's time to respond to reconciliation requests, we construct a sketch from
+     * the local reconciliation set, and return it to be sent to the initiator.
+     * If the peer was not previously registered for reconciliations or the peer didn't request
+     * to reconcile with us, return nullopt.
+     */
+    std::optional<std::vector<uint8_t>> RespondToReconciliationRequest(NodeId peer_id);
+
+    /**
+     * Step 3. Process a response to our reconciliation request.
+     * Returns an error if the peer seems to violate the protocol.
+     * Returns a structure containing data to request and announce, and a flag signaling
+     * whether reconciliation succeeded or failed.
+     */
+    util::Expected<HandleSketchResult, ReconciliationError> HandleSketch(NodeId peer_id, const std::vector<uint8_t>& skdata);
+
+    /**
+     * Step 4. Process the finalization of a round the peer initiated. Returns the transactions
+     * to announce: all the ones we sketched if the round failed, or the ones the peer asked for
+     * by short ID if it succeeded.
+     * Returns an error if the peer violates the protocol.
+     */
+    util::Expected<std::vector<Wtxid>, ReconciliationError> HandleReconcilDiff(NodeId peer_id, bool recon_result, const std::vector<uint32_t>& remote_missing_short_ids);
+};
+} // namespace node
 #endif // BITCOIN_NODE_TXRECONCILIATION_H

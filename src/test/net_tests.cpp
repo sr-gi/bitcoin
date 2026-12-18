@@ -1842,4 +1842,25 @@ BOOST_AUTO_TEST_CASE(addlocal_onlynet_externalip)
     fDiscover = discover_orig;
 }
 
+BOOST_AUTO_TEST_CASE(outbound_reconciliation_slots)
+{
+    ConnmanTestMsg connman{0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params()};
+    const auto slots = [&](int max_automatic_connections, int requested_slots) {
+        CConnman::Options options;
+        options.m_max_automatic_connections = max_automatic_connections;
+        options.m_max_outbound_reconciliation = requested_slots;
+        connman.Init(options);
+        return connman.GetMaxOutboundReconciliation();
+    };
+
+    // Default, we should get MAX_OUTBOUND_RECONCILIATION_CONNECTIONS
+    BOOST_CHECK_EQUAL(slots(DEFAULT_MAX_PEER_CONNECTIONS, MAX_OUTBOUND_RECONCILIATION_CONNECTIONS), MAX_OUTBOUND_RECONCILIATION_CONNECTIONS);
+    // No reconciliation slots requested, akin to running in blocksonly mode or without txreconciliation
+    BOOST_CHECK_EQUAL(slots(DEFAULT_MAX_PEER_CONNECTIONS, 0), 0);
+    // If we are running short on connection slots, the reconciliation slots are the ones affected.
+    const int fanout_plus_blocks_only{MAX_OUTBOUND_FULL_RELAY_CONNECTIONS + MAX_BLOCK_RELAY_ONLY_CONNECTIONS};
+    BOOST_CHECK_EQUAL(slots(fanout_plus_blocks_only, MAX_OUTBOUND_RECONCILIATION_CONNECTIONS), 0);
+    BOOST_CHECK_EQUAL(slots(fanout_plus_blocks_only + 1, MAX_OUTBOUND_RECONCILIATION_CONNECTIONS), 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
