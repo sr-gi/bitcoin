@@ -555,8 +555,8 @@ BOOST_FIXTURE_TEST_CASE(AnnounceTxsDuringIBD, TxReconciliationRelaySetup)
     BOOST_CHECK_EQUAL(invs_sent, 1);
 }
 
-// The notification that a transaction left the mempool is processed after the fact. If the
-// transaction is back in the mempool by then, it stays in the reconciliation sets.
+// A transaction reported as removed from the mempool leaves the reconciliation sets the next time
+// we get to send messages. If it is back in the mempool by then, it stays.
 BOOST_FIXTURE_TEST_CASE(StaleMempoolRemovalNotification, TxReconciliationRelaySetup)
 {
     LOCK(NetEventsInterface::g_msgproc_mutex);
@@ -577,16 +577,20 @@ BOOST_FIXTURE_TEST_CASE(StaleMempoolRemovalNotification, TxReconciliationRelaySe
     // A removal notification for a transaction that is in the mempool is ignored
     m_node.validation_signals->TransactionRemovedFromMempool(tx, MemPoolRemovalReason::EXPIRY, /*mempool_sequence=*/0);
     m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    m_node.peerman->SendMessages(recon);
     BOOST_CHECK(!removed_from_sets);
     // The same goes for one reported as removed for a block
     const auto* entry{WITH_LOCK(m_node.mempool->cs, return m_node.mempool->GetEntry(tx->GetHash()))};
     m_node.validation_signals->MempoolTransactionsRemovedForBlock(std::make_shared<const CBlock>(), {RemovedMempoolTransactionInfo{*entry}}, /*block_height=*/1);
     m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    m_node.peerman->SendMessages(recon);
     BOOST_CHECK(!removed_from_sets);
 
     // Once it actually leaves the mempool, it leaves the set
     WITH_LOCK(m_node.mempool->cs, m_node.mempool->removeRecursive(*tx, MemPoolRemovalReason::EXPIRY));
     m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    BOOST_CHECK(!removed_from_sets);
+    m_node.peerman->SendMessages(recon);
     BOOST_CHECK(removed_from_sets);
 
     m_node.validation_signals->UnregisterValidationInterface(m_node.peerman.get());

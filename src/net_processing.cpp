@@ -589,8 +589,10 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &block, const CBlockIndex* pindex) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
-    void TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence) override;
-    void MempoolTransactionsRemovedForBlock(const std::shared_ptr<const CBlock>& block, const std::vector<RemovedMempoolTransactionInfo>& txs_removed_for_block, unsigned int block_height) override;
+    void TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_removed_from_mempool_mutex);
+    void MempoolTransactionsRemovedForBlock(const std::shared_ptr<const CBlock>& block, const std::vector<RemovedMempoolTransactionInfo>& txs_removed_for_block, unsigned int block_height) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_removed_from_mempool_mutex);
     void UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void BlockChecked(const std::shared_ptr<const CBlock>& block, const BlockValidationState& state) override
@@ -605,7 +607,7 @@ public:
     bool ProcessMessages(CNode& node, std::atomic<bool>& interrupt) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex);
     bool SendMessages(CNode& node) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_removed_from_mempool_mutex);
 
     /** Implement PeerManager */
     void StartScheduledTasks(CScheduler& scheduler) override;
@@ -835,6 +837,9 @@ private:
     /** Immediately announce transactions to a given peer via INV message(s). Used to send transaction after reconciliation */
     void AnnounceReconciliationTxs(std::vector<Wtxid> remote_missing_wtxids, CNode& node, Peer& peer);
 
+    /** Remove the transactions that left the mempool from the reconciliation sets. */
+    void RemoveFromReconciliationSets() EXCLUSIVE_LOCKS_REQUIRED(!m_removed_from_mempool_mutex);
+
     /** Send a version message to a peer */
     void PushNodeVersion(CNode& pnode, const Peer& peer);
 
@@ -887,6 +892,11 @@ private:
     node::TxDownloadManager m_txdownloadman GUARDED_BY(m_tx_download_mutex);
 
     std::unique_ptr<node::TxReconciliationTracker> m_txreconciliation;
+
+    Mutex m_removed_from_mempool_mutex;
+    /** Transactions reported as removed from the mempool. The message handler thread removes
+     *  them from the reconciliation sets. */
+    std::vector<Wtxid> m_removed_from_mempool GUARDED_BY(m_removed_from_mempool_mutex);
 
     /** The height of the best chain */
     std::atomic<int> m_best_height{-1};
@@ -2278,9 +2288,9 @@ void PeerManagerImpl::TransactionRemovedFromMempool(const CTransactionRef& tx, M
 {
     // A transaction we can no longer serve must not stay in any reconciliation set: it would be
     // sketched, asked for, and then dropped, wasting sketch capacity and a round trip.
-    // This notification is processed after the fact, so make sure the transaction has not been
-    // resubmitted
-    if (m_txreconciliation && !m_mempool.exists(tx->GetWitnessHash())) m_txreconciliation->RemoveFromSets({tx->GetWitnessHash()});
+    if (!m_txreconciliation) return;
+    LOCK(m_removed_from_mempool_mutex);
+    m_removed_from_mempool.push_back(tx->GetWitnessHash());
 }
 
 void PeerManagerImpl::MempoolTransactionsRemovedForBlock(const std::shared_ptr<const CBlock>& block, const std::vector<RemovedMempoolTransactionInfo>& txs_removed_for_block, unsigned int block_height)
@@ -2288,14 +2298,21 @@ void PeerManagerImpl::MempoolTransactionsRemovedForBlock(const std::shared_ptr<c
     // Mined transactions are the bulk of the case above: removeUnchecked deliberately skips
     // TransactionRemovedFromMempool for MemPoolRemovalReason::BLOCK, so they only arrive here.
     if (!m_txreconciliation) return;
-
-    std::vector<Wtxid> wtxids;
-    wtxids.reserve(txs_removed_for_block.size());
+    LOCK(m_removed_from_mempool_mutex);
     for (const auto& removed : txs_removed_for_block) {
-        const Wtxid& wtxid{removed.info.m_tx->GetWitnessHash()};
-        // As above, skip what is back in the mempool (after a reorg, for instance)
-        if (!m_mempool.exists(wtxid)) wtxids.push_back(wtxid);
+        m_removed_from_mempool.push_back(removed.info.m_tx->GetWitnessHash());
     }
+}
+
+void PeerManagerImpl::RemoveFromReconciliationSets()
+{
+    std::vector<Wtxid> wtxids;
+    WITH_LOCK(m_removed_from_mempool_mutex, wtxids.swap(m_removed_from_mempool));
+    if (wtxids.empty()) return;
+
+    // The removals are processed after the fact, so skip what is back in the mempool (resubmitted,
+    // or after a reorg)
+    std::erase_if(wtxids, [&](const Wtxid& wtxid) { return m_mempool.exists(wtxid); });
     m_txreconciliation->RemoveFromSets(wtxids);
 }
 
@@ -6198,8 +6215,7 @@ void PeerManagerImpl::AnnounceTxs(CNode& node, const Peer& peer, Peer::TxRelay& 
             const auto result = m_txreconciliation->AddToSet(node.GetId(), Wtxid::FromUint256(inv.hash));
             if (result) continue;
 
-            // If adding fails due to a collision, fanout the colliding transaction too, unless it
-            // left the set in the meantime (mempool removals are processed on another thread)
+            // If adding fails due to a collision, fanout the colliding transaction too
             if (result.error().m_reason == node::ReconciliationError::SHORTID_COLLISION) {
                 const Wtxid collision{result.error().m_collision.value()};
                 if (m_txreconciliation->TryRemovingFromSet(node.GetId(), collision)) {
@@ -6684,6 +6700,8 @@ bool PeerManagerImpl::SendMessages(CNode& node)
             }
             peer.m_blocks_for_headers_relay.clear();
         }
+
+        if (m_txreconciliation) RemoveFromReconciliationSets();
 
         //
         // Message: inventory
